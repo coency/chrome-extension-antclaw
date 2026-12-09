@@ -56,7 +56,7 @@
 | 抖音 | ✅ 已接入 |
 | 哔哩哔哩 | 已接入视频稿件汇总、作品明细和封面导出；当前版本的完整真实账号验收仍需确认 |
 
-v1.4.5 已通过 93 项本地自动回归测试，覆盖接口异常、字段映射、分页、任务状态和下载等场景。测试使用合成响应；历史接口核对与截图示例不等于当前版本全部字段、全部账号均已验收。
+v1.4.6 已通过 93 项本地自动回归测试，覆盖接口异常、字段映射、分页、任务状态和下载等场景。测试使用合成响应；历史接口核对与截图示例不等于当前版本全部字段、全部账号均已验收。
 
 ## 导出字段
 
@@ -253,7 +253,8 @@ Compress-Archive -Path manifest.json,background.js,content.js,bilibili.js,popup.
 
 ## 版本与更新记录
 
-- 当前版本：**v1.4.5**（`manifest.json` 与本文档同步）。安装包及版本说明见 [GitHub Releases](https://github.com/coency/chrome-extension-antclaw/releases/tag/v1.4.5)。
+- 当前版本：**v1.4.6**（`manifest.json` 与本文档同步）。安装包及版本说明见 [GitHub Releases](https://github.com/coency/chrome-extension-antclaw/releases/tag/v1.4.6)。
+- v1.4.6 精简弹窗底部文案：移除 QQ 交流群提示和重复的 B 站累计数据说明，保留登录页面使用提示；B 站统计口径仍在提取结果中显示。
 - v1.4.5 移除 `unlimitedStorage` 权限，保留普通 `storage` 权限；同步更新隐私政策和存储限制说明。接口取数、CSV 和封面导出逻辑不变。
 - v1.4.4 修复代码审查发现的五项问题，并增加对应回归测试：
   - 视频号缺失、空数组和无效统计留空并提示；粉丝两列独立校验，不再制造零值或用渠道分解代替总量；

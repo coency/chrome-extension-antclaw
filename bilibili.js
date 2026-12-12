@@ -260,9 +260,31 @@ async function biliEnrichPosts(posts, warning, stopped = false) {
   return { loginExpired };
 }
 
+// 后续重复行只补齐缺失值，已取得的合法零值也必须保留。
+function fillBiliPost(post, item) {
+  for (const [key, field] of [['play', 'plays'], ['likes', 'likes'], ['fans', 'fans']]) {
+    if (post[field] != null && post[field] !== '') continue;
+    const value = biliNumber(item.stat?.[key]);
+    post[field] = Number.isSafeInteger(value) && value >= 0 ? value : '';
+  }
+  if (!post.coverUrl) {
+    const cover = biliCover(item.cover);
+    post.coverUrl = cover?.url || '';
+    post.coverExtension = cover?.extension || '';
+  }
+  if (post.duration == null || post.duration === '') {
+    const duration = biliNumber(item.duration);
+    post.duration = duration != null && duration >= 0 ? duration : '';
+  }
+  if (!post.videoParts?.length) post.videoParts = Array.isArray(item.videos) ? item.videos.map(video => ({ cid: video?.cid })) : null;
+}
+
 async function bilibiliExtract(period) {
   const R = biliPeriod(period), scopeLabel = period === 'week' ? '周度' : '月度';
-  const warning = [], posts = [], seen = new Set();
+  const warning = [], posts = [];
+  // 同一稿件可能在不同页只返回其中一种标识，分页按稿件数而非标识个数判断。
+  const byId = new Map(), records = new Set();
+  let aliasOnlyPage = false, sequence = 0;
   let summaryCsv = '', postCsv = '', listAvailable = false;
   let totals = BILI_METRICS.map(() => '');
   // 与官网导出相同：一次查询多个指标，各列独立验证完整日期覆盖。
@@ -291,7 +313,7 @@ async function bilibiliExtract(period) {
     ]);
   }
 
-  let invalidPosts = 0, missingMetrics = 0, unavailableCovers = 0, duplicates = 0;
+  let invalidPosts = 0, missingMetrics = 0, unavailableCovers = 0, duplicates = 0, conflicts = 0;
   try {
     for (let page = 1; !loginExpired && page <= BILI_MAX_PAGES; page++) {
       const data = await biliRequest('archive/index', { pn: page, ps: BILI_PAGE_SIZE, scene: 'archive_compare', order: 0 });
@@ -299,37 +321,59 @@ async function bilibiliExtract(period) {
       const pager = data.pager || {}, total = biliNumber(pager.total);
       if (!Number.isSafeInteger(total) || total < data.list.length || Number(pager.pn) !== page) throw new Error('作品分页信息异常，无法确认列表完整性');
       listAvailable = true;
-      let added = 0;
+      let added = 0, aliasSeen = false;
       for (const item of data.list) {
         const bvid = item && typeof item.bvid === 'string' && /^BV[0-9A-Za-z]{10}$/.test(item.bvid) ? item.bvid : '';
-        const aid = item && biliNumber(item.aid);
-        const id = bvid || (Number.isSafeInteger(aid) && aid > 0 ? 'av' + aid : '');
+        const rawAid = item && biliNumber(item.aid);
+        const aid = Number.isSafeInteger(rawAid) && rawAid > 0 ? rawAid : '';
+        const av = aid ? 'av' + aid : '';
+        const id = bvid || av;
         if (!id) { invalidPosts++; continue; }
-        if (seen.has(id)) { duplicates++; continue; }
-        seen.add(id); added++;
-        // 只使用发布时间 pubtime；ctime 是稿件创建时间，不能作为替代。
-        const day = biliDay(item.pubtime);
-        if (!day) { invalidPosts++; continue; }
-        if (day < R.startD || day > R.endD) continue;
-        const stat = item.stat && typeof item.stat === 'object' ? item.stat : {};
-        const metrics = ['play', 'likes', 'fans'].map((key) => {
-          const value = biliNumber(stat[key]);
-          return Number.isSafeInteger(value) ? value : '';
-        });
-        if (metrics.some((value) => value === '')) missingMetrics++;
-        const cover = biliCover(item.cover);
-        if (!cover) unavailableCovers++;
-        const duration = biliNumber(item.duration);
-        posts.push({
-          id, bvid, aid: Number.isSafeInteger(aid) ? aid : '', title: typeof item.title === 'string' ? item.title : '',
-          publish: biliDate(item.pubtime), pubtime: Number(item.pubtime), duration: duration != null && duration >= 0 ? duration : '',
-          videoParts: Array.isArray(item.videos) ? item.videos.map((video) => ({ cid: video && video.cid })) : null,
-          plays: metrics[0], likes: metrics[1], fans: metrics[2],
-          url: 'https://www.bilibili.com/video/' + id, coverUrl: cover ? cover.url : '', coverExtension: cover ? cover.extension : '',
-        });
+        const bvRecord = byId.get(bvid), avRecord = byId.get(av);
+        if ((bvRecord?.aid && aid && bvRecord.aid !== aid) || (avRecord?.bvid && bvid && avRecord.bvid !== bvid)) {
+          conflicts++;
+          continue;
+        }
+        // 若先后收到仅含 AV、仅含 BV 的两行，直到平台明确关联两者时才合并。
+        let record = bvRecord || avRecord;
+        if (bvRecord && avRecord && bvRecord !== avRecord) {
+          record = bvRecord.order < avRecord.order ? bvRecord : avRecord;
+          const other = record === bvRecord ? avRecord : bvRecord;
+          if (!record.day) { record.day = other.day; record.post = other.post; }
+          else if (record.post && other.post) {
+            for (const [key, value] of Object.entries(other.post)) {
+              if (record.post[key] == null || record.post[key] === '') record.post[key] = value;
+            }
+          }
+          records.delete(other);
+          duplicates++;
+        }
+        if (record) {
+          duplicates++;
+          if (record.bvid !== bvid || record.aid !== aid) aliasSeen = true;
+        } else {
+          record = { order: sequence++, bvid, aid };
+          records.add(record);
+          added++;
+        }
+        if (bvid) { record.bvid = bvid; byId.set(bvid, record); }
+        if (av) { record.aid = aid; byId.set(av, record); }
+        // 仅使用 pubtime，沿用首次有效发布时间。周期外作品只保留去重所需信息。
+        if (!record.day) {
+          record.day = biliDay(item.pubtime);
+          if (record.day >= R.startD && record.day <= R.endD) {
+            record.post = {
+              title: typeof item.title === 'string' ? item.title : '',
+              publish: biliDate(item.pubtime), pubtime: Number(item.pubtime),
+            };
+          }
+        }
+        if (record.post) fillBiliPost(record.post, item);
       }
-      if (seen.size >= total) break;
-      if (!data.list.length || !added) { warning.push('作品分页未取得新数据，仅导出已获取作品，列表可能不完整'); break; }
+      if (records.size >= total) break;
+      // 允许单页只补齐别名，再次没有新稿件则及时停止。
+      if (!data.list.length || (!added && (!aliasSeen || aliasOnlyPage))) { warning.push('作品分页未取得新数据，仅导出已获取作品，列表可能不完整'); break; }
+      aliasOnlyPage = !added;
       if (page === BILI_MAX_PAGES) { warning.push('作品列表达到 ' + BILI_MAX_PAGES + ' 页上限，仅导出已获取的周期内作品'); break; }
       await sleep(600);
     }
@@ -340,6 +384,15 @@ async function bilibiliExtract(period) {
     }
     warning.push('作品获取失败，已获取的作品予以保留，列表可能不完整：' + e.message);
   }
+  for (const { day, aid, bvid, post } of records) {
+    if (!day) invalidPosts++;
+    if (!post) continue;
+    if ([post.plays, post.likes, post.fans].includes('')) missingMetrics++;
+    if (!post.coverUrl) unavailableCovers++;
+    const id = bvid || 'av' + aid;
+    posts.push({ ...post, id, aid, bvid, url: 'https://www.bilibili.com/video/' + id });
+  }
+  if (conflicts) warning.push(conflicts + ' 条稿件 BV 与 AV 标识冲突，已跳过冲突记录，请核对作品数量');
   if (invalidPosts) warning.push(invalidPosts + ' 条作品缺少有效标识或发布时间，已跳过');
   if (duplicates) warning.push('已去重 ' + duplicates + ' 条重复作品；分页期间列表可能发生变化，请核对作品数量');
   if (missingMetrics) warning.push(missingMetrics + ' 篇作品的累计统计字段缺失或格式异常，相关单元格留空');
@@ -355,8 +408,8 @@ async function bilibiliExtract(period) {
       ...posts.map((p) => [p.title, p.publish, p.coverFileName, p.duration, p.plays, p.likes, p.fans, p.comments, p.favorites, p.coins, p.shares, p.danmaku, ...BILI_EXTRA_POST_COLUMNS.map(([field]) => p[field])]),
     ]);
   }
-  if (!summaryCsv && !listAvailable) throw new Error(warning.join('；') || 'B 站未返回可导出的数据');
-  if (!summaryCsv) warning.push(posts.length ? '汇总数据不可用，仍可下载已获取的作品明细与可用封面' : '汇总数据不可用，本周期也未获取到可下载作品');
+  if (!summaryCsv && !posts.length) throw new Error([...warning, 'B 站未返回可导出的数据'].join('；'));
+  if (!summaryCsv) warning.push('汇总数据不可用，仍可下载已获取的作品明细与可用封面');
   return {
     platform: '哔哩哔哩', scopeLabel, periodName: R.label, period: R.label,
     rangeText: fmtRange(R.startD) + '-' + fmtRange(R.endD), summaryCsv, postCsv, posts, count: posts.length,

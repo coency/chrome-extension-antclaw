@@ -22,11 +22,16 @@ function storage(initial = {}) {
 }
 function background(local = storage()) {
   let listener;
-  const events = [], notifications = [];
+  const events = [], notifications = [], tabs = {};
   const context = vm.createContext({
     crypto: { randomUUID }, Date, setTimeout: () => 1,
     chrome: {
       storage: { local },
+      tabs: {
+        onRemoved: { addListener(fn) { tabs.removed = fn; } },
+        onUpdated: { addListener(fn) { tabs.updated = fn; } },
+        async sendMessage() { return { active: tabs.active }; },
+      },
       runtime: {
         onMessage: { addListener(fn) { listener = fn; } },
         async sendMessage(message) { events.push({ message, state: structuredClone(local.state) }); },
@@ -36,8 +41,10 @@ function background(local = storage()) {
     },
   });
   vm.runInContext(source('background.js'), context);
-  const send = (message, tabId = 1) => new Promise((resolve) => listener(message, { tab: { id: tabId } }, resolve));
-  return { local, send, events, notifications };
+  const send = (message, tabId = 1) => new Promise((resolve) => {
+    if (listener(message, { tab: { id: tabId } }, resolve) !== true) resolve({ ok: false });
+  });
+  return { local, send, events, notifications, tabs };
 }
 function content(sendMessage = async () => {}, overrides = {}) {
   let listener;
@@ -56,7 +63,7 @@ function popup(local, overrides = {}) {
     addEventListener(event, fn) { this.events[event] = fn; },
   }]));
   const context = vm.createContext({
-    Date, URL, Blob, TextEncoder, setTimeout, clearTimeout,
+    Date, URL, Blob, TextEncoder, AbortController, setTimeout, clearTimeout,
     setInterval(fn) { intervals.set(++intervalId, fn); return intervalId; },
     clearInterval(id) { intervals.delete(id); },
     document: { getElementById: (id) => elements[id] },
@@ -87,7 +94,7 @@ for (const code of [8, 1001]) {
     assert.equal(result.count, 1);
     assert.equal(result.posts[0].kw, '');
     assert.match(result.warning, /最大流量来源.*1 篇获取失败/);
-    assert.match(result.warning, /搜索关键词.*1 篇获取失败/);
+    assert.match(result.warning, code === 8 ? /搜索关键词.*跳过 1 篇/ : /搜索关键词.*1 篇获取失败/);
     assert.equal(result.warning.includes('登录失效'), code === 8);
   });
 }
@@ -364,8 +371,11 @@ async function channelResult({ totalData = channelTotals(), tabs = channelNames.
 const summaryRow = (result) => result.summaryCsv.trimEnd().split('\n')[1].split(',');
 
 test('视频号空汇总、渠道和粉丝数组留空并提示，不制造零值', async () => {
-  const result = await channelResult({ totalData: {}, tabs: [], fans: { total: [], netAdd: [] } });
-  assert.deepEqual(summaryRow(result).slice(1), Array(14).fill(''));
+  const empty = { totalData: {}, tabs: [], fans: { total: [], netAdd: [] } };
+  await assert.rejects(channelResult(empty), /没有可导出的有效数据/);
+  const result = await channelResult({ ...empty, posts: [channelPost(1)] });
+  assert.equal(result.summaryCsv, '');
+  assert.equal(result.count, 1);
   assert.match(result.warning, /汇总.*留空/);
   assert.match(result.warning, /来源.*留空/);
   assert.match(result.warning, /关注者.*留空/);
@@ -497,7 +507,7 @@ test('共享请求 HTTP 错误不重试、不读取响应体且清理计时器',
 const douyinItem = (id, count = 7) => ({ id, description: '作品' + id, create_time: new Date('2026-09-15T12:00:00+08:00').getTime() / 1000, metrics: { view_count: count } });
 async function douyinPages(pages) {
   const calls = [];
-  const { context } = content(undefined, { Date: ReviewDate, setTimeout: (fn, ms) => setTimeout(fn, ms === 600 ? 0 : ms) });
+  const { context } = content(undefined, { Date: ReviewDate, setTimeout: fn => { fn(); } });
   context.axhr = async (url) => {
     calls.push(url);
     if (url.includes('work_list')) {
@@ -545,7 +555,7 @@ test('封面下载期间收到另一平台周期结果，ZIP 名称和内容仍�
   const ui = popup(local);
   await tick();
   const pending = deferred(), saved = [], fetched = [];
-  ui.context.fetch = async (url) => { fetched.push(url); await pending.promise; return { ok: true, arrayBuffer: async () => Uint8Array.from([7, 8]).buffer }; };
+  ui.context.fetch = async (url) => { fetched.push(url); await pending.promise; return mockCover(png); };
   ui.context.saveBlob = async (name, blob) => { saved.push({ name, blob }); return true; };
   const download = ui.elements.zipCover.events.click();
   await tick();
@@ -563,7 +573,7 @@ test('封面下载期间收到另一平台周期结果，ZIP 名称和内容仍�
   const nameLength = zip.readUInt16LE(26), extraLength = zip.readUInt16LE(28);
   assert.equal(zip.subarray(30, 30 + nameLength).toString(), 'A.png');
   const offset = 30 + nameLength + extraLength;
-  assert.deepEqual([...zip.subarray(offset, offset + zip.readUInt32LE(18))], [7, 8]);
+  assert.deepEqual(zip.subarray(offset, offset + zip.readUInt32LE(18)), png);
 });
 
 
@@ -578,4 +588,445 @@ test('抖音缺少 ID 的作品明确跳过，不发出无法关联的补充请�
     const params = new URL(url).searchParams;
     assert.equal(params.get('item_id') || params.get('id'), '1');
   }
+});
+
+const channelPost = (id, extra = {}) => ({
+  objectId: String(id), createTime: 1789444800, readCount: id, fullPlayRate: 0,
+  avgPlayTimeSec: 3, desc: { media: [{ videoPlayLen: 10 }] }, ...extra,
+});
+async function channelPages(pages) {
+  let calls = 0;
+  const { context } = content(undefined, { Date: ReviewDate, setTimeout: fn => setTimeout(fn, 0) });
+  context.readFinderId = async () => 'test@finder';
+  context.axhr = async url => {
+    if (url.includes('post_list')) {
+      const data = pages[calls++];
+      return data?.errCode ? data : { errCode: 0, data };
+    }
+    if (url.includes('fans_trend')) return { errCode: 0, data: { total: [1], netAdd: [0] } };
+    return { errCode: 0, data: { totalData: channelTotals(), dataByTabtype: channelNames.map(tabTypeName => ({ tabTypeName, data: { browse: [0] } })) } };
+  };
+  return { result: await context.channelsExtract('month'), calls };
+}
+
+test('视频号按作品标识去重，跨过单页重复，不能按时间戳合并', async () => {
+  const { result, calls } = await channelPages([[1, 2], [2], [3]].map(ids => ({ list: ids.map(id => channelPost(id)), totalCount: 3 })));
+  assert.deepEqual(Array.from(result.posts, p => p.plays), [1, 2, 3]);
+  assert.equal(calls, 3);
+  assert.match(result.warning, /去重/);
+});
+
+test('视频号提前空页、异常列表、总数异常及未取得新作品均提示不完整', async () => {
+  const first = { list: [channelPost(1)], totalCount: 3 };
+  for (const tail of [[{ list: [], totalCount: 3 }], [{ list: {} }], [{ list: [], totalCount: -1 }], [first, first]]) {
+    const { result, calls } = await channelPages([first, ...tail]);
+    assert.equal(result.count, 1);
+    assert.match(result.warning, /不完整/);
+    assert.ok(calls <= 3);
+  }
+  const { result } = await channelPages([{ list: [], totalCount: 0 }]);
+  assert.equal(result.warning, '');
+  assert.equal(result.count, 0);
+});
+
+test('视频号第二页登录失效仍可下载第一页作品和汇总', async () => {
+  const { result } = await channelPages([{ list: [channelPost(1)], totalCount: 2 }, { errCode: 300334 }]);
+  assert.equal(result.count, 1);
+  assert.ok(result.summaryCsv && result.postCsv);
+  assert.match(result.warning, /登录已失效/);
+});
+
+test('抖音跳过游标前进的空页，警告异常响应及循环游标', async () => {
+  const { result } = await douyinPages([{ items: [douyinItem(1)] }, { items: [], aweme_list: [] }, { items: [douyinItem(2)] }]);
+  assert.equal(result.count, 2);
+  const bad = await douyinPages([{ items: [douyinItem(1)] }, { items: {} }]);
+  assert.equal(bad.result.count, 1);
+  assert.match(bad.result.warning, /不完整/);
+  const { result: stopped, calls } = await dyScenario({
+    page: n => ({ status_code: 0, items: [], has_more: true, max_cursor: n % 2 }),
+  });
+  assert.match(stopped.warning, /游标/);
+  assert.equal(calls.filter(u => u.includes('work_list')).length, 2);
+});
+
+test('抖音第 200 页是硬上限，仅有后续页时提示截断', async () => {
+  for (const size of [200, 201]) {
+    const { result, calls } = await douyinPages(Array.from({ length: size }, (_, i) => ({ items: [douyinItem(i + 1)] })));
+    assert.equal(calls.filter(u => u.includes('work_list')).length, 200);
+    assert.equal(result.count, 200);
+    assert.equal(result.warning.includes('200 页'), size === 201);
+  }
+});
+
+const metric = (english_metric_name, metric_value) => ({ english_metric_name, metric_value });
+async function dyScenario({
+  dash = [metric('play_cnt', 0)], fans = { status_code: 0, metrics: [metric('net_fans_cnt', -1)] },
+  page = () => ({ status_code: 0, items: [douyinItem(1)], has_more: false }),
+  detail = () => ({ status_code: 0 }), calls = [],
+} = {}) {
+  const { context } = content(undefined, { Date: ReviewDate, setTimeout: fn => { fn(); } });
+  let index = 0;
+  context.axhr = async url => {
+    calls.push(url);
+    if (url.includes('dashboard/fans')) {
+      if (fans instanceof Error) throw fans;
+      return fans;
+    }
+    if (url.includes('dashboard')) return { status_code: 0, metrics: dash };
+    if (url.includes('work_list')) return page(++index);
+    return detail(url);
+  };
+  return { result: await context.douyinExtract('month', 4), calls };
+}
+const extraCalls = calls => calls.filter(u => u.includes('/item/') || u.includes('/item_analysis/'));
+
+test('抖音翻页中断保留前页作品，登录失效后停止补查', async () => {
+  const { result, calls } = await dyScenario({ page: n => n === 1
+    ? { status_code: 0, items: [douyinItem(1)], has_more: 1, max_cursor: 1 } : { status_code: 8 } });
+  assert.equal(result.count, 1);
+  assert.match(result.postCsv, /作品1/);
+  assert.match(result.warning, /登录已失效/);
+  assert.equal(extraCalls(calls).length, 0);
+});
+
+test('抖音 20 篇作品登录失效只允许已在途请求，非登录错误继续', async () => {
+  for (const status_code of [8, 1001]) {
+    const { result, calls } = await dyScenario({
+      page: () => ({ status_code: 0, items: Array.from({ length: 20 }, (_, i) => douyinItem(i + 1)), has_more: 0 }),
+      detail: () => ({ status_code }),
+    });
+    assert.equal(result.count, 20);
+    const requests = extraCalls(calls);
+    if (status_code === 8) {
+      assert.ok(requests.length > 0 && requests.length <= 4);
+      assert.ok(requests.every(u => !u.includes('/keyword')));
+      assert.match(result.warning, /跳过/);
+    } else assert.equal(requests.length, 40);
+  }
+});
+
+test('粉丝接口空值、业务失败、超时不丢总览及作品，失效时停止新请求', async () => {
+  for (const fans of [{ status_code: 0, metrics: [] }, { status_code: 1001 }, new Error('timeout'), { status_code: 8 }]) {
+    const { result, calls } = await dyScenario({ fans });
+    assert.equal(summaryRow(result)[3], '0');
+    assert.equal(summaryRow(result)[11], '');
+    assert.match(result.warning, /粉丝/);
+    assert.equal(result.count, fans.status_code === 8 ? 0 : 1);
+    if (fans.status_code === 8) {
+      assert.equal(calls.length, 2);
+      assert.match(result.warning, /登录已失效/);
+    }
+  }
+});
+
+test('无汇总指标且没有作品时抖音不保存空 CSV，仍支持仅有有效作品', async () => {
+  const options = { dash: [], fans: { status_code: 0, metrics: [] } };
+  await assert.rejects(dyScenario({ ...options, page: () => ({ status_code: 0 }) }), /汇总|数据/);
+  const { result } = await dyScenario(options);
+  assert.equal(result.summaryCsv, '');
+  assert.equal(result.count, 1);
+});
+
+test('异常指标留空并提示，保留合法零值及负净增', async () => {
+  for (const raw of [null, '  ', false, 'bad', -1, Infinity]) {
+    const { result } = await dyScenario({
+      dash: [metric('avg_view_second', raw), metric('completion_rate_5s', raw), metric('play_cnt', 0)],
+      page: () => ({ status_code: 0, items: [{ ...douyinItem(1), metrics: {
+        avg_view_second: raw, completion_rate: raw, bounce_rate_2s: 0, view_count: raw,
+      } }], has_more: false }),
+    });
+    assert.deepEqual(summaryRow(result).slice(7, 12), ['', '', '', '', '-1']);
+    assert.equal(result.posts[0].finish, '');
+    assert.equal(result.posts[0].plays, '');
+    assert.equal(result.posts[0].avgPlay, '');
+    assert.equal(result.posts[0].bounce2s, '0.00%');
+    assert.match(result.warning, /留空/);
+    assert.doesNotMatch(result.summaryCsv + result.postCsv, /NaN|Infinity/);
+  }
+  const wx = await channelResult({ posts: [channelPost(1, { fullPlayRate: 1.7 }), channelPost(2, { fullPlayRate: 'bad' }), channelPost(3)] });
+  assert.deepEqual(Array.from(wx.posts, p => p.fullRate), ['', '', '0.00%']);
+  assert.match(wx.warning, /完播率/);
+});
+
+test('后台拒绝不可下载的空结果，保留旧缓存，失败仅冷却 5 秒', async () => {
+  const local = storage({ lastResult: sample }), bg = background(local);
+  const { taskId } = await bg.send(begin);
+  const reply = await bg.send({ type: 'endExtraction', taskId, data: { ...sample, summaryCsv: '', posts: [], count: 0, postCsv: '标题\n' } });
+  assert.equal(reply.ok, false);
+  assert.deepEqual(local.state.lastResult, sample);
+  assert.equal(bg.events.at(-1).message.type, 'extractFailed');
+  assert.equal(local.state.lastResultAtMap, undefined);
+  assert.ok((await bg.send(begin)).cooldown <= 5);
+});
+
+test('配额不足时仅原弹窗可下载，广播和通知必须说明未保存', async () => {
+  const local = storage({ lastResult: sample });
+  const original = local.set;
+  local.set = async v => { if (v.lastResult) throw new Error('quota'); await original(v); };
+  const bg = background(local);
+  const first = popup(local, { sendMessage: async (id, msg, done) => {
+    const { taskId } = await bg.send(begin);
+    done(await bg.send({ type: 'endExtraction', taskId, data: { ...sample, count: 2, posts: [{}, {}] } }));
+  } });
+  await tick();
+  await first.elements.extract.events.click();
+  assert.equal(first.elements.csv.disabled, false);
+  assert.match(first.elements.status.textContent, /未保存/);
+  assert.match(bg.notifications[0].message, /未保存/);
+  assert.doesNotMatch(bg.notifications[0].message, /可打开扩展下载/);
+  assert.notEqual(bg.events[0].message.type, 'extractDone');
+  assert.equal(local.state.lastResult.count, 1);
+  const reopened = popup(local);
+  await tick();
+  assert.equal(reopened.elements.csv.disabled, true);
+  assert.match(reopened.elements.status.textContent, /存储失败/);
+  assert.doesNotMatch(reopened.elements.status.textContent, /尽快下载/);
+});
+
+test('同平台同周期失败后重开及切换回原周期都不启用旧结果', async () => {
+  const local = storage({ lastResult: sample, lastError: { platform: '抖音', period: 'month', message: '重试失败', at: Date.now() } });
+  const ui = popup(local);
+  await tick();
+  for (const period of ['week', 'month']) {
+    ui.elements.period.value = period;
+    ui.elements.period.events.change();
+    await tick();
+    assert.equal(ui.elements.csv.disabled, true);
+    assert.equal(ui.elements.postCsv.disabled, true);
+    assert.equal(ui.elements.result.textContent, '');
+    assert.equal(ui.elements.status.textContent.includes('重试失败'), period === 'month');
+  }
+});
+
+test('跨平台成功不能清除前一个平台的 5 秒失败冷却，弹窗与后台一致', async () => {
+  const bg = background();
+  const a = await bg.send(begin);
+  await bg.send({ type: 'endExtraction', taskId: a.taskId, error: '失败' });
+  const b = await bg.send({ ...begin, platform: '视频号' }, 2);
+  await bg.send({ type: 'endExtraction', taskId: b.taskId, data: { ...sample, platform: '视频号' } }, 2);
+  const ui = popup(bg.local);
+  await tick();
+  ui.elements.platform.value = '抖音';
+  ui.elements.platform.events.change();
+  await tick();
+  assert.equal(ui.elements.extract.disabled, true);
+  assert.ok((await bg.send(begin)).cooldown > 0);
+  bg.local.state.lastFailureAtMap['抖音'] -= 6000;
+  assert.equal((await bg.send(begin)).ok, true);
+});
+
+test('活动任务续期必须匹配原标签与任务，后台重启后仍保护长任务', async () => {
+  const bg = background();
+  const { taskId } = await bg.send(begin);
+  const old = Date.now() - 31 * 60000;
+  bg.local.state.runningAt = old;
+  const worker = background(bg.local);
+  const pulse = { type: 'extractionHeartbeat', taskId };
+  assert.equal((await worker.send(pulse, 3)).ok, false);
+  assert.equal((await worker.send({ ...pulse, taskId: 'late' })).ok, false);
+  assert.equal(worker.local.state.runningAt, old);
+  assert.equal((await worker.send(pulse)).ok, true);
+  assert.equal((await worker.send(begin, 2)).busy, true);
+  assert.equal((await worker.send({ type: 'endExtraction', taskId, data: sample })).ok, true);
+});
+
+test('内容脚本在任务运行时发心跳，结束后清理计时器', async () => {
+  const pending = deferred(), timers = new Map(), messages = [];
+  const page = content(async msg => { messages.push(msg); return { ok: true, taskId: 'original' }; }, {
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  page.context.douyinExtract = () => pending.promise;
+  const request = page.send({ type: 'extract', platform: '抖音' });
+  await tick();
+  assert.equal(timers.size, 1);
+  const [timer, ms] = [...timers][0];
+  assert.ok(ms > 0 && ms < 30 * 60000);
+  timers.delete(timer);
+  await timer();
+  assert.equal(messages[1].type, 'extractionHeartbeat');
+  assert.equal(messages[1].taskId, 'original');
+  assert.equal((await page.send({ type: 'checkExtraction', taskId: 'original' })).active, true);
+  pending.resolve(sample);
+  await request;
+  assert.equal(timers.size, 0);
+  assert.equal((await page.send({ type: 'checkExtraction', taskId: 'original' })).active, false);
+});
+
+test('标签页被关闭或刷新时只释放对应的中断任务，旧回包不覆盖缓存', async () => {
+  for (const reason of ['removed', 'updated']) {
+    const bg = background(storage({ lastResult: sample }));
+    const { taskId } = await bg.send(begin);
+    bg.tabs.removed(3);
+    bg.tabs.updated(1, { status: 'loading' });
+    bg.tabs.active = true;
+    bg.tabs.updated(1, { status: 'complete' });
+    await tick();
+    assert.equal(bg.local.state.running, true);
+    bg.tabs.active = false;
+    if (reason === 'removed') bg.tabs.removed(1);
+    else bg.tabs.updated(1, { status: 'complete' });
+    await tick();
+    assert.equal(bg.local.state.running, false);
+    assert.equal(bg.events.at(-1).message.type, 'extractFailed');
+    assert.deepEqual(bg.local.state.lastResult, sample);
+    assert.equal((await bg.send({ type: 'endExtraction', taskId, data: sample })).ok, false);
+    assert.equal((await bg.send({ ...begin, platform: '视频号' }, 2)).ok, true);
+  }
+});
+
+test('已打开的弹窗在任务失联超时后自动恢复，不必关闭再打开', async () => {
+  const local = storage({ running: true, runningAt: Date.now(), runningPlatform: '抖音' });
+  const ui = popup(local);
+  await tick();
+  assert.equal(ui.elements.extract.disabled, true);
+  local.state.runningAt -= 31 * 60000;
+  for (const fn of [...ui.intervals.values()]) fn();
+  await tick();
+  assert.equal(ui.elements.extract.disabled, false);
+  assert.equal(ui.elements.platform.disabled, false);
+  assert.equal(ui.intervals.size, 0);
+});
+
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+function mockCover(data, type = '') {
+  return { ok: true, headers: { get: () => type }, arrayBuffer: async () => Uint8Array.from(data).buffer };
+}
+async function coverPopup(urls) {
+  const posts = urls.map(name => ({ coverUrl: 'https://i0.hdslb.com/' + name, coverFileName: name + '.png' }));
+  const ui = popup(storage({ lastResult: { ...sample, coverFolder: '封面', posts } }));
+  await tick();
+  ui.saved = [];
+  ui.context.saveBlob = async (name, blob) => { ui.saved.push(Buffer.from(await blob.arrayBuffer())); return true; };
+  return ui;
+}
+
+test('封面下载超时覆盖请求与响应体，ZIP 只保留有效图片并清理计时器', async () => {
+  const ui = await coverPopup(['ok', 'headers', 'body', 'expired', 'empty', 'error', 'invalid']);
+  const timers = new Set();
+  ui.context.setTimeout = fn => { timers.add(fn); return fn; };
+  ui.context.clearTimeout = fn => timers.delete(fn);
+  const hang = signal => new Promise((resolve, reject) => {
+    if (!signal) return reject(new Error('missing abort'));
+    signal.addEventListener('abort', () => reject(new Error('timeout')), { once: true });
+  });
+  ui.context.fetch = async (url, options) => {
+    const name = url.split('/').at(-1);
+    if (name === 'headers') return hang(options?.signal);
+    if (name === 'body') return { ok: true, arrayBuffer: () => hang(options?.signal) };
+    if (name === 'expired') return mockCover(Buffer.from('<html>expired</html>'), 'image/jpeg');
+    if (name === 'empty') return mockCover([]);
+    if (name === 'error') return { ok: false, status: 404 };
+    if (name === 'invalid') return mockCover([7, 8]);
+    return mockCover(png, 'application/octet-stream');
+  };
+  const download = ui.elements.zipCover.events.click();
+  await tick();
+  assert.equal(timers.size, 2);
+  for (const timeout of [...timers]) timeout();
+  await download;
+  assert.equal(timers.size, 0);
+  assert.equal(ui.saved.length, 1);
+  assert.match(ui.elements.status.textContent, /已打包 1 张封面.*6 张失败/);
+  assert.ok(ui.saved[0].includes(Buffer.from('ok.png')));
+  assert.ok(!ui.saved[0].includes(Buffer.from('expired')));
+  assert.equal(ui.saved[0].readUInt16LE(ui.saved[0].length - 12), 1);
+});
+
+test('全部封面为 200 错误页或空响应时不生成 ZIP', async () => {
+  const ui = await coverPopup(['html', 'empty']);
+  ui.context.fetch = async u => mockCover(u.endsWith('html') ? Buffer.from('<html>error</html>') : []);
+  await ui.elements.zipCover.events.click();
+  assert.equal(ui.saved.length, 0);
+  assert.match(ui.elements.status.textContent, /没有可打包封面/);
+});
+
+test('本地自然周跨夏令时、年界及北京时间的起止日期和周编号', () => {
+  const { execFileSync } = require('node:child_process');
+  for (const [tz, now, start, end, label] of [
+    ['America/New_York', '2026-03-12', '20260302', '20260308', '2026年10周'],
+    ['America/New_York', '2026-11-04', '20261026', '20261101', '2026年44周'],
+    ['Europe/Berlin', '2026-03-31', '20260323', '20260329', '2026年13周'],
+    ['Asia/Shanghai', '2026-03-12', '20260302', '20260308', '2026年10周'],
+    ['Asia/Shanghai', '2026-01-07', '20251229', '20260104', '2026年1周'],
+  ]) {
+    const code = [
+      "const vm=require('node:vm'), fs=require('node:fs');",
+      "class Local extends Date { constructor(...args) { super(...(args.length ? args : [process.argv[1] + 'T12:00:00'])); } }",
+      "const ctx = { Date:Local, chrome:{runtime:{onMessage:{addListener(){}}}} };",
+      "vm.runInNewContext(fs.readFileSync('content.js','utf8'),ctx);",
+      "const r=ctx.weekInfo();",
+      "console.log(JSON.stringify([r.startD, r.endD, r.label, ctx.cDate(r.startTs).slice(-5), ctx.cDate(r.endTs).slice(-5)]));",
+    ].join('\n');
+    const result = execFileSync(process.execPath, ['-e', code, now], {
+      cwd: path.join(__dirname, '..'), env: { ...process.env, TZ: tz }, encoding: 'utf8', windowsHide: true,
+    });
+    assert.deepEqual(JSON.parse(result), [start, end, label, '00:00', '00:00'], tz);
+  }
+});
+
+test('隐私说明区分平台请求、本地缓存和用户另存的文件，并与权限一致', () => {
+  const policy = source('docs/index.html').replace(/<[^>]*>/g, '');
+  assert.match(policy, /平台.*接口/);
+  assert.match(policy, /封面.*请求|请求.*封面/);
+  assert.match(policy, /卸载.*本地存储/);
+  assert.match(policy, /不会.*删除.*(CSV|ZIP)/);
+  assert.doesNotMatch(policy, /不传输.*任何数据|不存在数据传输泄露风险|不留任何数据|从不离开浏览器/);
+  const manifest = JSON.parse(source('manifest.json'));
+  assert.ok(!manifest.permissions.includes('unlimitedStorage'));
+  for (const url of manifest.host_permissions) assert.ok(policy.includes(url.split('/')[2]));
+});
+
+test('抖音确认登录失效后不再重试其他在途补充请求', async () => {
+  const requests = [], pending = [];
+  const { context } = content(undefined, {
+    Date: ReviewDate,
+    setTimeout(fn, ms) { if (ms === 900) pending.push(fn); return fn; },
+    clearTimeout() {},
+    async fetch(url) {
+      const ok = payload => ({ ok: true, json: async () => payload });
+      if (url.includes('dashboard')) return ok({ status_code: 0, metrics: [metric('play_cnt', 1)] });
+      if (url.includes('work_list')) return ok({ status_code: 0, items: [douyinItem(1), douyinItem(2)], has_more: false });
+      requests.push(url);
+      if (url.includes('item_id=1')) throw new Error('network');
+      return ok({ status_code: 8 });
+    },
+  });
+  const work = context.douyinExtract('month', 2);
+  await tick();
+  for (let i = 0; i < 3 && pending.length; i++) {
+    pending.shift()();
+    await tick();
+  }
+  const result = await work;
+  assert.equal(requests.length, 2);
+  assert.equal(result.count, 2);
+  assert.match(result.warning, /登录失效/);
+});
+
+test('抖音正常完整响应的 CSV 列序、比例、时长与来源保持一致', async () => {
+  const { result } = await dyScenario({
+    dash: ['publish_cnt','homepage_view_cnt','play_cnt','digg_cnt','comment_cnt','share_count','completion_rate_5s','bounce_rate_2s','cover_click_ratio','avg_view_second']
+      .map((key, i) => metric(key, [1,2,3,4,5,6,0.7,0.08,0.09,10.23][i])),
+    fans: { status_code: 0, metrics: ['net_fans_cnt','new_fans_cnt','cancel_fans_cnt','home_view_fans_cnt','total_fans_cnt']
+      .map((key, i) => metric(key, [-1,2,3,4,5][i])) },
+    page: () => ({ status_code: 0, items: [{ ...douyinItem(1), metrics: {
+      view_count: 5, like_count: 6, comment_count: 7, share_count: 8, favorite_count: 9, danmaku_count: 10,
+      completion_rate: 0.11, completion_rate_5s: 0.12, bounce_rate_2s: 0.13, avg_view_second: 14.25,
+      subscribe_count: 15, unsubscribe_count: 16, fan_view_proportion: 0.17,
+    } }], aweme_list: [{ item_id: '1', duration: 4500 }], has_more: 0 }),
+    detail: url => url.includes('play/source')
+      ? { status_code: 0, play_source: [{ key: 'search', value: 2 }, { key: 'homepage_hot', value: 3 }] }
+      : { status_code: 0, inspire_search: ['测试'] },
+  });
+  assert.equal(result.warning, '');
+  assert.deepEqual(summaryRow(result), ['2026年09月','1','2','3','4','5','6','70.00%','8.00%','9.00%','10.23','-1','2','3','4','5']);
+  assert.deepEqual(result.postCsv.trimEnd().split('\n')[1].split(',').slice(3),
+    ['4','5','6','7','8','9','10','11.00%','12.00%','13.00%','14.25','15','16','17.00%','推荐页','测试']);
+});
+
+test('视频号缺少作品标识时保留同秒作品并明确提示，不能当作已确认取全', async () => {
+  const { result } = await channelPages([{ list: [channelPost(1, { objectId: null }), channelPost(2, { objectId: null })], totalCount: 2 }]);
+  assert.deepEqual(Array.from(result.posts, p => p.plays), [1, 2]);
+  assert.match(result.warning, /缺少可靠标识.*不完整/);
 });

@@ -655,3 +655,52 @@ test('B 站登录失效且没有取得有效汇总或列表时仍报告失败', 
     await assert.rejects(setup(options).extract(), /登录已失效/);
   }
 });
+
+for (const avFirst of [false, true]) {
+  test('BV 与 AV 跨页去重并补齐 BV 号，保留第 40 件作品，先出现 ' + (avFirst ? 'AV' : 'BV'), async () => {
+    const app = setup({ pageResponse(pn) {
+      const list = pn === 1 ? Array.from({ length: 20 }, (_, i) => item(i + 1, i === 19 && avFirst ? { bvid: '' } : {}))
+        : pn === 2 ? [item(20, avFirst ? {} : { bvid: '' }), ...Array.from({ length: 19 }, (_, i) => item(i + 21))]
+          : [item(40)];
+      return { code: 0, data: { list, pager: { pn, total: 40 } } };
+    } });
+    const result = await app.extract();
+    assert.deepEqual(Array.from(result.posts, p => p.aid), Array.from({ length: 40 }, (_, i) => i + 1));
+    assert.equal(result.posts[19].bvid, item(20).bvid);
+    assert.equal(result.posts[19].comments, 3);
+    assert.equal(app.calls.filter(c => c.url.includes('archive_diagnose/overview?bvid=' + item(20).bvid)).length, 1);
+    assert.match(result.warning, /去重 1 条/);
+  });
+}
+
+test('汇总不可用且仅拿到周期外作品就中断，向后台报告失败', async () => {
+  const messages = [];
+  const app = setup({
+    graph: { code: -400 }, ...unavailableExtras,
+    pageResponse: pn => pn === 1 ? { code: 0, data: {
+      list: [item(1, { pubtime: seconds('2026-10-03T00:00:00Z') })], pager: { pn, total: 2 },
+    } } : { code: -101 },
+    sendMessage: async msg => { messages.push(msg); return { ok: !msg.error, taskId: 'b1' }; },
+  });
+  const reply = await app.send({ type: 'extract', platform: '哔哩哔哩', period: 'month' });
+  assert.equal(reply.ok, false);
+  assert.match(messages.at(-1).error, /登录已失效/);
+  assert.equal(messages.at(-1).data, undefined);
+});
+
+test('作品累计量拒绝负数，保留其他合法字段', async () => {
+  const r = await setup({ pages: [[item(1, { stat: { play: -1, likes: -2, fans: 0 } })]] }).extract();
+  assert.deepEqual([r.posts[0].plays, r.posts[0].likes, r.posts[0].fans], ['', '', 0]);
+  assert.match(r.warning, /统计字段.*留空/);
+});
+
+test('同一作品先分别出现 AV 和 BV，再返回两者关联时合并，保留后续稿件', async () => {
+  const app = setup({ pageResponse: pn => ({ code: 0, data: {
+    list: pn === 1 ? [item(1, { bvid: '' }), item(1, { aid: null })]
+      : pn === 2 ? [item(1), item(2)] : [item(3)], pager: { pn, total: 3 },
+  } }) });
+  const result = await app.extract();
+  assert.deepEqual(Array.from(result.posts, p => p.aid), [1, 2, 3]);
+  assert.equal(result.posts[0].bvid, item(1).bvid);
+  assert.equal(app.calls.filter(c => c.url.includes('archive_diagnose/overview?bvid=' + item(1).bvid)).length, 1);
+});

@@ -1,6 +1,6 @@
 // popup.js —— 统一多平台弹窗：三步式（平台/周期/功能）
 const HINT = '（可先关闭，完成后再回来下载）';
-const RUNNING_STALE_MS = 30 * 60 * 1000; // 提取中超过 30 分钟视为陈旧（防死锁），自动重置
+const RUNNING_STALE_MS = 30 * 60 * 1000; // 距离最近一次活动超过 30 分钟视为已失联
 const FAIL_COOLDOWN_S = 5; // 提取失败后的短冷却：既提示可立即重试，又保持「不能连点」的风控约束
 // 平台 → 官方登录/数据中心地址（未登录/未打开平台页时，按所选平台提示）
 const LOGIN_URL = {
@@ -10,11 +10,23 @@ const LOGIN_URL = {
 };
 let latest = null;
 let extracting = false;
+let failedSelection = null;
+let temporaryResult = false;
+let runningTimer = null;
 let requestPending = false; // 本弹窗发起的请求由回包处理，重新打开的弹窗由广播恢复。
 let stateVersion = 0; // 使旧的异步恢复/冷却查询失效，避免覆盖新任务的界面。
 function isRunning(v) { return v && Object.hasOwn(LOGIN_URL, v.runningPlatform) && v.running && v.runningAt && Date.now() - v.runningAt < RUNNING_STALE_MS; }
 function setRunning(value) {
   extracting = value;
+  if (runningTimer !== null) { clearInterval(runningTimer); runningTimer = null; }
+  if (value && !requestPending) {
+    // 只检查轻量状态，避免长任务中反复读取上一个完整 CSV。
+    runningTimer = setInterval(() => {
+      chrome.storage.local.get(['running', 'runningAt', 'runningPlatform']).then(v => {
+        if (extracting && !requestPending && !isRunning(v)) restore();
+      }).catch(() => { /* 下次复查 */ });
+    }, 5000);
+  }
   $('platform').disabled = value; $('period').disabled = value;
   if (value) { clearCooldown(); setExtractBtn(false); setBtns(false); $('result').textContent = ''; setStatus('提取中…' + HINT); }
 }
@@ -26,10 +38,13 @@ function restore() {
     setRunning(!!isRunning(v));
     if (extracting) return;
     latest = v && v.lastResult && Object.hasOwn(LOGIN_URL, v.lastResult.platform) ? v.lastResult : null;
+    temporaryResult = false;
+    failedSelection = null;
     if (v && v.lastError && Object.hasOwn(LOGIN_URL, v.lastError.platform)) {
+      failedSelection = v.lastError;
       $('platform').value = v.lastError.platform;
       $('period').value = v.lastError.period || 'month';
-      setBtns(false); $('result').textContent = ''; refreshBtnState(); return;
+      applySelectionState(); return;
     }
     if (latest) { syncSelectsToLatest(); applySelectionState(); }
     else { setBtns(false); $('result').textContent = ''; setStatus(''); refreshBtnState(); }
@@ -90,11 +105,20 @@ function syncSelectsToLatest() {
 // 结果摘要与提示都跟随「当前所选平台+周期」：与已加载数据一致则显示并启用下载，不一致则清空（避免切换后仍显示旧平台/周期的数据与提示）。
 function applySelectionState() {
   if (extracting || requestPending) return;
-  if (!latest) { setBtns(false); $('result').textContent = ''; setStatus(''); refreshBtnState(); return; }
   const plat = $('platform').value, period = $('period').value;
+  const failed = failedSelection?.platform === plat && (failedSelection.period || 'month') === period;
+  if (failed || !latest) {
+    setBtns(false); $('result').textContent = '';
+    setStatus(failed ? '提取失败！' + failedSelection.message : '', failed);
+    refreshBtnState();
+    return;
+  }
   const latestPeriod = latest.scopeLabel === '周度' ? 'week' : 'month';
   const match = plat === latest.platform && period === latestPeriod;
-  if (match) { render(latest); setBtns(true); refreshBtnState('已加载上次结果，可直接点击上方「下载」'); }
+  if (match) {
+    render(latest); setBtns(true);
+    refreshBtnState(temporaryResult ? '本次结果未保存，请在当前弹窗下载' : '已加载上次结果，可直接点击上方「下载」');
+  }
   else { setBtns(false); $('result').textContent = ''; setStatus(''); refreshBtnState(); } // 重置后仍更新当前平台「提取数据」冷却状态
 }
 function render(d) {
@@ -169,16 +193,19 @@ function refreshBtnState(doneMsg) {
   if (extracting || requestPending) return;
   const version = ++stateVersion;
   const platform = $('platform').value;
-  chrome.storage.local.get(['running', 'runningAt', 'runningPlatform', 'lastResultAtMap', 'lastError']).then((v) => {
+  chrome.storage.local.get(['running', 'runningAt', 'runningPlatform', 'lastResultAtMap', 'lastFailureAtMap', 'lastError']).then((v) => {
     if (version !== stateVersion || extracting || requestPending || platform !== $('platform').value) return;
     if (isRunning(v)) { setRunning(true); return; }
     const map = (v && v.lastResultAtMap) || {};
     const at = map[platform] || 0;
     const error = v && v.lastError && v.lastError.platform === platform ? v.lastError : null;
-    const remain = Math.ceil((Math.max(at + COOLDOWN_S * 1000, error ? error.at + FAIL_COOLDOWN_S * 1000 : 0) - Date.now()) / 1000);
+    const failureAt = Math.max(v.lastFailureAtMap?.[platform] || 0, error?.at || 0);
+    const remain = Math.ceil((Math.max(at + COOLDOWN_S * 1000, failureAt + FAIL_COOLDOWN_S * 1000) - Date.now()) / 1000);
     if (remain > 0) startCooldown(remain);
     else { setExtractBtn(true); clearCooldown(); }
-    if (error) setStatus('提取失败！' + error.message, true);
+    if (error && (error.period || 'month') === $('period').value && !temporaryResult) {
+      setStatus('提取失败！' + error.message, true);
+    }
     else if (doneMsg) setStatus(doneMsg);
   }).catch((e) => {
     if (version !== stateVersion || extracting || requestPending) return;
@@ -198,9 +225,16 @@ async function doExtract() {
     if (r && r.busy) { restore(); return; }
     if (r && r.cooldown) { setStatus(r.error, true); startCooldown(r.cooldown); return; }
     if (!r || !r.ok) throw new Error((r && r.error) || '无响应');
-    latest = r.data; render(latest); syncSelectsToLatest(); setBtns(true); startCooldown(COOLDOWN_S, '完成 ✓ 可点击上方「下载」保存');
+    failedSelection = null;
+    temporaryResult = r.persisted === false;
+    latest = r.data; render(latest); syncSelectsToLatest(); setBtns(true);
+    if (temporaryResult) {
+      startCooldown(FAIL_COOLDOWN_S);
+      setStatus('本次结果未保存，请在当前弹窗下载，关闭后需重新提取', true);
+    } else startCooldown(COOLDOWN_S, '完成 ✓ 可点击上方「下载」保存');
   } catch (e) {
     requestPending = false; setRunning(false);
+    failedSelection = { platform: $('platform').value, period: $('period').value, message: e.message };
     setBtns(false); clearCooldown(); setStatus('提取失败！' + e.message, true);
     startCooldown(FAIL_COOLDOWN_S); // 失败也给短冷却：不能因为"失败"就绕过连点约束
   }
@@ -209,6 +243,32 @@ $('extract').addEventListener('click', doExtract);
 // 注意：不因切换平台/周期而清空 60 秒冷却，避免绕过风控；冷却由 startCooldown 统一管理。
 $('csv').addEventListener('click', async () => { if (!latest || !latest.summaryCsv) { setStatus('请先「提取数据」或本次汇总数据不可用', true); return; } const ok = await download(latest.platform + '_' + latest.periodName + '_' + latest.scopeLabel + '汇总数据统计.csv', '\uFEFF' + latest.summaryCsv, 'text/csv'); if (ok) setStatus('已发起下载汇总CSV'); });
 $('postCsv').addEventListener('click', async () => { if (!latest || !latest.posts || !latest.posts.length) { setStatus('请先「提取数据」或本期无作品', true); return; } const ok = await download(latest.platform + '_' + latest.periodName + '_' + latest.scopeLabel + '作品数据统计.csv', '\uFEFF' + latest.postCsv, 'text/csv'); if (ok) setStatus('已发起下载单篇CSV'); });
+// 封面链接过期时可能返回成功状态的网页，不能只检查 HTTP 状态或扩展名。
+function isCoverImage(bytes) {
+  const matches = (offset, ...signature) => signature.every((byte, i) => bytes[offset + i] === byte);
+  const ascii = (offset, text) => matches(offset, ...new TextEncoder().encode(text));
+  if (bytes.length < 12) return false;
+  return matches(0, 0xff, 0xd8, 0xff) ||
+    matches(0, 0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10) ||
+    (ascii(0, 'RIFF') && ascii(8, 'WEBP')) ||
+    ascii(0, 'GIF87a') || ascii(0, 'GIF89a') ||
+    ascii(4, 'ftypavif') || ascii(4, 'ftypavis');
+}
+async function getCover(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (!isCoverImage(bytes)) throw new Error('未返回有效封面图片');
+    return bytes;
+  } catch (e) {
+    if (controller.signal.aborted) throw new Error('下载超时');
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+
 $('zipCover').addEventListener('click', async () => {
   const result = latest;
   if (!result || !result.posts || !result.posts.length) { setStatus('请先「提取数据」或无封面', true); return; }
@@ -222,12 +282,10 @@ $('zipCover').addEventListener('click', async () => {
     // 并发取图（弹窗内存有限，固定 5 并发）；失败的把域名一并带出，便于判断是否缺 host_permissions
     const files = await pMapLimit(5, targets, async (p) => {
       try {
-        const r = await fetch(p.coverUrl);
-        if (!r.ok) { fails.push(p.coverFileName + '(HTTP ' + r.status + ')'); return null; }
-        return { name: p.coverFileName, data: new Uint8Array(await r.arrayBuffer()) };
+        return { name: p.coverFileName, data: await getCover(p.coverUrl) };
       } catch (e) {
         let host = ''; try { host = new URL(p.coverUrl).host; } catch (e2) {}
-        fails.push(p.coverFileName + (host ? '@' + host : '') + '(网络/' + ((e && e.message) || '取图失败') + ')');
+        fails.push(p.coverFileName + (host ? '@' + host : '') + '(' + ((e && e.message) || '取图失败') + ')');
         return null;
       } finally {
         done++;

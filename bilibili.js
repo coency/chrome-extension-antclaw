@@ -74,36 +74,61 @@ async function biliRequest(path, params) {
   if (!json.data || typeof json.data !== 'object') throw new Error('B 站接口未返回有效数据');
   return json.data;
 }
-function biliTrendTotal(series, days, { allowDecimal = false, allowNegative = true } = {}) {
+// 按指标独立合计。缺日不补零，同一天的相同值只算一次，有冲突时跳过该天。
+function biliTrendTotal(series, days, { allowNegative = true } = {}) {
   if (!Array.isArray(series)) return { value: '', reason: '缺少逐日数据' };
-  const wanted = new Set(days), values = new Map();
+  const wanted = new Set(days), values = new Map(), issues = new Set();
   for (const point of series) {
     const date = biliDay(point && point.date_key);
-    if (!date) return { value: '', reason: '日期格式异常' };
+    if (!date) { issues.add('日期格式异常'); continue; }
     if (!wanted.has(date)) continue;
     const value = biliNumber(point.total_inc);
-    if (value == null || (!allowDecimal && !Number.isSafeInteger(value)) || (!allowNegative && value < 0)) return { value: '', reason: '存在无效指标值' };
-    if (values.has(date)) return { value: '', reason: '存在重复日期' };
-    values.set(date, value);
+    if (!Number.isSafeInteger(value) || (!allowNegative && value < 0)) {
+      issues.add('无效指标值');
+      continue;
+    }
+    if (values.has(date)) {
+      issues.add('重复日期');
+      if (values.get(date) !== value) values.set(date, null);
+    } else values.set(date, value);
   }
-  const missing = days.filter((day) => !values.has(day));
-  if (missing.length) return { value: '', reason: '缺少 ' + missing.length + ' 天（如 ' + fmtRange(missing[0]) + '）' };
-  const total = [...values.values()].reduce((sum, n) => sum + n, 0);
-  return (allowDecimal ? Number.isFinite(total) && Math.abs(total) <= Number.MAX_SAFE_INTEGER : Number.isSafeInteger(total))
-    ? { value: allowDecimal ? Number(total.toFixed(6)) : total, reason: '' } : { value: '', reason: '指标总量超出安全数值范围' };
+
+  // 逐日增量可能为负数。先精确求和，避免中间值越界后又抵消造成舍入。
+  let sum = 0n, hasValue = false;
+  for (const value of values.values()) {
+    if (value == null) continue;
+    sum += BigInt(value);
+    hasValue = true;
+  }
+  const reason = [...issues].join('、');
+  if (!hasValue) return { value: '', reason: reason || '没有本期有效数据' };
+  const total = Number(sum);
+  if (!Number.isSafeInteger(total)) return { value: '', reason: '指标总量超出安全数值范围' };
+  return { value: total, reason };
+}
+
+function biliSummaryWarnings(results, labels, warning) {
+  const issues = new Map();
+  results.forEach(({ value, reason }, i) => {
+    if (!reason) return;
+    const message = reason + (value === '' ? '，对应列留空' : '，已按有效日期统计');
+    if (!issues.has(message)) issues.set(message, []);
+    issues.get(message).push(labels[i]);
+  });
+  for (const [message, names] of issues) {
+    warning.push('汇总' + (names.length === labels.length ? '各项' : names.join('、')) + '，' + message);
+  }
 }
 
 async function biliExtraSummary(R, warning) {
   try {
     const data = await biliRequest('v2/overview/stat/graph', { period: 2, s_locale: 'zh_CN', type: 'visitor' });
     const series = data.data_tendency && Object.prototype.hasOwnProperty.call(data.data_tendency, 'visitor') ? data.data_tendency.visitor : data.tendency;
-    const total = biliTrendTotal(series, R.days, { allowNegative: false });
-    if (total.reason) warning.push('汇总「' + BILI_EXTRA_SUMMARY_HEADERS[0] + '」未导出：' + total.reason);
-    return [total.value];
+    return biliTrendTotal(series, R.days, { allowNegative: false });
   } catch (e) {
     if (e.loginExpired) throw e;
     warning.push('汇总「' + BILI_EXTRA_SUMMARY_HEADERS[0] + '」获取失败，留空：' + e.message);
-    return [''];
+    return { value: '' };
   }
 }
 
@@ -286,30 +311,28 @@ async function bilibiliExtract(period) {
   const byId = new Map(), records = new Set();
   let aliasOnlyPage = false, sequence = 0;
   let summaryCsv = '', postCsv = '', listAvailable = false;
-  let totals = BILI_METRICS.map(() => '');
-  // 与官网导出相同：一次查询多个指标，各列独立验证完整日期覆盖。
+  let totals = BILI_METRICS.map(() => ({ value: '' }));
   try {
     const data = await biliRequest('v2/overview/stat/graph', { period: 2, s_locale: 'zh_CN', type: BILI_METRICS.map(([key]) => key).join(',') });
-    totals = BILI_METRICS.map(([key, label]) => {
-      const total = biliTrendTotal(data.data_tendency && data.data_tendency[key], R.days);
-      if (total.reason) warning.push('汇总「' + label + '」未导出：' + total.reason);
-      return total.value;
-    });
+    totals = BILI_METRICS.map(([key]) => biliTrendTotal(data.data_tendency?.[key], R.days));
   } catch (e) {
     if (e.loginExpired) throw e;
     warning.push('汇总获取失败：' + e.message);
   }
-  let loginExpired = false, extraTotals = [''];
-  try { extraTotals = await biliExtraSummary(R, warning); }
+  let loginExpired = false, visitor = { value: '' };
+  try { visitor = await biliExtraSummary(R, warning); }
   catch (e) {
-    if (!e.loginExpired || !totals.some((value) => value !== '')) throw e;
+    if (!e.loginExpired || !totals.some(({ value }) => value !== '')) throw e;
     loginExpired = true;
     warning.push('扩展汇总获取失败：' + e.message + '；已保留基础汇总，停止后续作品请求');
   }
-  if (totals.concat(extraTotals).some((value) => value !== '')) {
+  const labels = [...BILI_METRICS.map(([, label]) => label), ...BILI_EXTRA_SUMMARY_HEADERS];
+  const results = [...totals, visitor];
+  biliSummaryWarnings(results, labels, warning);
+  if (results.some(({ value }) => value !== '')) {
     summaryCsv = toCsv([
-      ['周期', '开始日期', '结束日期', ...BILI_METRICS.map(([, label]) => label), ...BILI_EXTRA_SUMMARY_HEADERS],
-      [R.label, fmtRange(R.startD), fmtRange(R.endD), ...totals, ...extraTotals],
+      ['周期', '开始日期', '结束日期', ...labels],
+      [R.label, fmtRange(R.startD), fmtRange(R.endD), ...results.map(({ value }) => value)],
     ]);
   }
 

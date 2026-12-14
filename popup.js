@@ -30,6 +30,20 @@ function setRunning(value) {
   $('platform').disabled = value; $('period').disabled = value;
   if (value) { clearCooldown(); setExtractBtn(false); setBtns(false); $('result').textContent = ''; setStatus('提取中…' + HINT); }
 }
+// 兼容旧版 B 站缓存。只去掉周期和警告中彼此对应的缺日说明，不改写存储。
+function displayResult(data) {
+  if (data?.platform !== '哔哩哔哩' || !data.warning?.startsWith('汇总') || !data.summaryCsv) return data;
+  const label = '\n' + data.period + '（';
+  const start = data.summaryCsv.indexOf(label);
+  if (start < 0) return data;
+  const end = data.summaryCsv.indexOf('）,', start);
+  if (end < 0) return data;
+  const note = data.summaryCsv.slice(start + label.length, end);
+  const prefix = '汇总' + note;
+  if (!note.includes(' 天，缺 ') || (data.warning !== prefix && !data.warning.startsWith(prefix + '；'))) return data;
+  return { ...data, warning: data.warning.slice(prefix.length + 1),
+    summaryCsv: data.summaryCsv.slice(0, start) + '\n' + data.period + data.summaryCsv.slice(end + 1) };
+}
 function restore() {
   if (requestPending) return;
   const version = ++stateVersion;
@@ -37,7 +51,7 @@ function restore() {
     if (requestPending || version !== stateVersion) return;
     setRunning(!!isRunning(v));
     if (extracting) return;
-    latest = v && v.lastResult && Object.hasOwn(LOGIN_URL, v.lastResult.platform) ? v.lastResult : null;
+    latest = v && v.lastResult && Object.hasOwn(LOGIN_URL, v.lastResult.platform) ? displayResult(v.lastResult) : null;
     temporaryResult = false;
     failedSelection = null;
     if (v && v.lastError && Object.hasOwn(LOGIN_URL, v.lastError.platform)) {
@@ -124,8 +138,8 @@ function applySelectionState() {
 function render(d) {
   let t = '平台: ' + d.platform + ' · 周期: ' + d.period + ' （' + (d.rangeText || d.scopeLabel) + '）\n';
   t += '单篇作品: ' + d.count + ' 条\n';
-  if (d.dataNote) t += d.dataNote + '\n';
   if (d.warning) t += '⚠ ' + d.warning + '\n';
+  if (d.dataNote) t += d.dataNote + '\n';
   $('result').textContent = t;
 }
 // 下载：objectURL 不能在 downloads.download() 的回调里立刻 revoke——大 CSV / 封面 ZIP 可能还没读完就被中断。
@@ -227,7 +241,7 @@ async function doExtract() {
     if (!r || !r.ok) throw new Error((r && r.error) || '无响应');
     failedSelection = null;
     temporaryResult = r.persisted === false;
-    latest = r.data; render(latest); syncSelectsToLatest(); setBtns(true);
+    latest = displayResult(r.data); render(latest); syncSelectsToLatest(); setBtns(true);
     if (temporaryResult) {
       startCooldown(FAIL_COOLDOWN_S);
       setStatus('本次结果未保存，请在当前弹窗下载，关闭后需重新提取', true);
@@ -248,11 +262,27 @@ function isCoverImage(bytes) {
   const matches = (offset, ...signature) => signature.every((byte, i) => bytes[offset + i] === byte);
   const ascii = (offset, text) => matches(offset, ...new TextEncoder().encode(text));
   if (bytes.length < 12) return false;
-  return matches(0, 0xff, 0xd8, 0xff) ||
+  return isJpeg(bytes) ||
     matches(0, 0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10) ||
     (ascii(0, 'RIFF') && ascii(8, 'WEBP')) ||
     ascii(0, 'GIF87a') || ascii(0, 'GIF89a') ||
     ascii(4, 'ftypavif') || ascii(4, 'ftypavis');
+}
+// 明细可能已先下载，不能事后改 ZIP 里的文件名。抖音返回的 WebP 需按 .jpg 编码。
+function isJpeg(bytes) {
+  return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+}
+async function asJpeg(bytes) {
+  if (isJpeg(bytes)) return bytes;
+  const bitmap = await createImageBitmap(new Blob([bytes]));
+  try {
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    canvas.getContext('2d', { alpha: false }).drawImage(bitmap, 0, 0);
+    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.95 });
+    const jpeg = new Uint8Array(await blob.arrayBuffer());
+    if (!isJpeg(jpeg)) throw new Error('封面转换 JPEG 失败');
+    return jpeg;
+  } finally { bitmap.close(); }
 }
 async function getCover(url) {
   const controller = new AbortController();
@@ -282,7 +312,9 @@ $('zipCover').addEventListener('click', async () => {
     // 并发取图（弹窗内存有限，固定 5 并发）；失败的把域名一并带出，便于判断是否缺 host_permissions
     const files = await pMapLimit(5, targets, async (p) => {
       try {
-        return { name: p.coverFileName, data: await getCover(p.coverUrl) };
+        const bytes = await getCover(p.coverUrl);
+        const needsJpeg = result.platform === '抖音' && /\.jpe?g$/i.test(p.coverFileName);
+        return { name: p.coverFileName, data: needsJpeg ? await asJpeg(bytes) : bytes };
       } catch (e) {
         let host = ''; try { host = new URL(p.coverUrl).host; } catch (e2) {}
         fails.push(p.coverFileName + (host ? '@' + host : '') + '(' + ((e && e.message) || '取图失败') + ')');

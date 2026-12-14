@@ -278,6 +278,33 @@ test('B 站共享后台任务锁、完成状态和平台冷却', async () => {
   assert.ok((await bg.send({ ...begin, platform: '哔哩哔哩' })).cooldown > 0);
 });
 
+test('B 站部分周报提取和恢复后均可下载，去除旧版缺日说明并保留其他警告', async () => {
+  const data = { ...sample, platform: '哔哩哔哩', scopeLabel: '周度', period: '2026年50周',
+    summaryCsv: '周期,播放量\n2026年50周,21\n', warning: '作品指标异常', dataNote: '作品按发布时间筛选',
+    posts: [{ coverUrl: 'https://i0.hdslb.com/a.jpg', coverFileName: '01_BV0000000001.jpg' }] };
+  const note = '已统计 6/7 天，缺 2026.12.13';
+  const cached = { ...data, warning: '汇总' + note + '；' + data.warning,
+    summaryCsv: data.summaryCsv.replace(data.period, data.period + '（' + note + '）') };
+  const local = storage({ lastResult: cached });
+  const ui = popup(local, {
+    query: (_, done) => done([{ id: 2, url: 'https://member.bilibili.com/' }]),
+    sendMessage: (_, msg, done) => done({ ok: true, data }),
+  });
+  await tick();
+  function check() {
+    assert.equal(ui.elements.csv.disabled, false);
+    assert.equal(ui.elements.postCsv.disabled, false);
+    assert.equal(ui.elements.zipCover.disabled, false);
+    assert.doesNotMatch(ui.elements.result.textContent, /6\/7 天|2026\.12\.13/);
+    assert.match(ui.elements.result.textContent, /⚠ 作品指标异常\n作品按发布时间筛选/);
+    assert.equal(vm.runInContext('latest.summaryCsv', ui.context), data.summaryCsv);
+  }
+  check();
+  assert.deepEqual(local.state.lastResult, cached);
+  await ui.elements.extract.events.click();
+  check();
+});
+
 test('恢复 B 站部分成功结果时，仅启用有效产物下载', async () => {
   const local = storage({ lastResult: { ...sample, platform: '哔哩哔哩', summaryCsv: '', dataNote: '所选周期发布作品的累计数据' } });
   const ui = popup(local);
@@ -986,7 +1013,7 @@ test('抖音确认登录失效后不再重试其他在途补充请求', async ()
     async fetch(url) {
       const ok = payload => ({ ok: true, json: async () => payload });
       if (url.includes('dashboard')) return ok({ status_code: 0, metrics: [metric('play_cnt', 1)] });
-      if (url.includes('work_list')) return ok({ status_code: 0, items: [douyinItem(1), douyinItem(2)], has_more: false });
+      if (url.includes('work_list')) return Response.json({ status_code: 0, items: [douyinItem(1), douyinItem(2)], has_more: false });
       requests.push(url);
       if (url.includes('item_id=1')) throw new Error('network');
       return ok({ status_code: 8 });
@@ -1029,4 +1056,241 @@ test('视频号缺少作品标识时保留同秒作品并明确提示，不能�
   const { result } = await channelPages([{ list: [channelPost(1, { objectId: null }), channelPost(2, { objectId: null })], totalCount: 2 }]);
   assert.deepEqual(Array.from(result.posts, p => p.plays), [1, 2]);
   assert.match(result.warning, /缺少可靠标识.*不完整/);
+});
+
+// 用原始 JSON 模拟抖音的 19 位数字 ID。先转成 JS Number 会在测试入口就丢失末位。
+const longIdA = '7461234567890123456';
+const longIdB = '7461234567890123457';
+function rawDouyinRow(idLiteral, time, plays, title = '作品') {
+  return '{"id":' + idLiteral + ',"create_time":' + time + ',"metrics":{"view_count":' + plays +
+    '},"description":' + JSON.stringify(title) + ',"cover":{"url_list":["https://cover.douyinpic.com/example.jpg"]}}';
+}
+async function extractRawPages(pages, period = 'month') {
+  const bg = background(), urls = [];
+  let page = 0;
+  class December extends Date {
+    constructor(...args) { super(...(args.length ? args : ['2026-12-14T10:00:00+08:00'])); }
+  }
+  const app = content(msg => bg.send(msg), {
+    Date: December,
+    setTimeout(fn, ms) { return setTimeout(fn, ms === 600 || ms === 900 ? 0 : ms); },
+    async fetch(url) {
+      urls.push(url);
+      if (url.includes('work_list')) return new Response(pages[page++]);
+      if (url.includes('play/source')) return Response.json({ status_code: 0, play_source: [{ key: 'search', value: 3 }] });
+      if (url.includes('search/keyword')) return Response.json({ status_code: 0, inspire_search: ['示例'] });
+      return Response.json({ status_code: 0, metrics: [metric('play_cnt', 16), metric('net_fans_cnt', -2)] });
+    },
+  });
+  const reply = await app.send({ type: 'extract', platform: '抖音', period, concurrency: 2 });
+  assert.equal(reply.ok, true, reply.error);
+  const ui = popup(bg.local);
+  await tick();
+  return { result: reply.data, ui, urls };
+}
+const november = Date.parse('2026-11-15T12:00:00+08:00') / 1000;
+
+test('抖音原始数字长 ID 跨页不丢位，明细、封面 ZIP 和补充请求对应同一作品', async () => {
+  assert.equal(Number(longIdA), Number(longIdB));
+  const title = '保留原文 "id":7461234567890123456 以及斜杠\\和引号"';
+  const first = rawDouyinRow(longIdA, november, 5, title);
+  const second = rawDouyinRow(longIdB, november - 1, 6);
+  const duplicate = rawDouyinRow(JSON.stringify(longIdA), november, 9);
+  const { result, ui, urls } = await extractRawPages([
+    '{"status_code":0,"items":[' + first + '],"aweme_list":[{"item_id":' + longIdB + ',"duration":22000}],"has_more":1,"max_cursor":' + longIdB + '}',
+    '{"status_code":0,"items":[' + second + ',' + duplicate + '],"aweme_list":[{"item_id":"' + longIdA + '","aweme_id":' + longIdA + ',"duration":11000}],"has_more":0}',
+  ]);
+  assert.equal(result.count, 2);
+  assert.equal(result.rangeText, '2026.11.01-2026.11.30');
+  assert.equal(result.posts[0].title, title);
+  assert.deepEqual(Array.from(result.posts, p => [p.duration, p.plays]), [[11, 5], [22, 6]]);
+  assert.match(result.warning, /去重 1 条/);
+  assert.doesNotMatch(result.warning, /缺少有效 ID|缺少基础信息/);
+  assert.equal(new URL(urls.filter(u => u.includes('work_list'))[1]).searchParams.get('max_cursor'), longIdB);
+  const names = ['01_' + longIdA + '.jpg', '02_' + longIdB + '.jpg'];
+  assert.deepEqual(Array.from(result.posts, p => p.coverFileName), names);
+  for (const key of ['item_id', 'id']) {
+    const ids = extraCalls(urls).map(url => new URL(url).searchParams.get(key)).filter(Boolean);
+    assert.deepEqual(ids.sort(), [longIdA, longIdB]);
+  }
+  assert.equal(ui.elements.postCsv.disabled, false);
+  assert.equal(ui.elements.zipCover.disabled, false);
+  let csv, zip;
+  ui.context.download = async (name, text) => { csv = text; return true; };
+  ui.context.fetch = async () => mockCover([255,216,255,224,0,16,74,70,73,70,0,1,255,217], 'image/jpeg');
+  ui.context.saveBlob = async (name, blob) => { zip = Buffer.from(await blob.arrayBuffer()); return true; };
+  await ui.elements.postCsv.events.click();
+  await ui.elements.zipCover.events.click();
+  for (const name of names) {
+    assert.ok(csv.includes(name));
+    assert.ok(zip.includes(Buffer.from(name)));
+  }
+});
+
+test('抖音两页 80 个数字长 ID 先保留准确身份，再按 11 月筛选并恢复两个下载按钮', async () => {
+  const pages = [0, 1].map(page => {
+    const rows = Array.from({ length: 40 }, (_, i) => {
+      const index = page * 40 + i;
+      const day = index < 20 ? '2026-12-05' : index < 60 ? '2026-11-09' : '2026-10-31';
+      return rawDouyinRow(String(BigInt(longIdA) + BigInt(index)), Date.parse(day + 'T12:00:00+08:00') / 1000, index);
+    });
+    return '{"status_code":0,"items":[' + rows.join(',') + '],"has_more":' + (1 - page) + ',"max_cursor":40}';
+  });
+  const { result, ui, urls } = await extractRawPages(pages);
+  assert.equal(result.count, 40);
+  assert.equal(result.warning, '');
+  assert.equal(result.posts[0].plays, 20);
+  assert.equal(result.posts.at(-1).plays, 59);
+  assert.equal(extraCalls(urls).length, 80);
+  assert.equal(ui.elements.postCsv.disabled, false);
+  assert.equal(ui.elements.zipCover.disabled, false);
+});
+
+test('抖音确实缺失或无效的作品 ID 不补猜，列表无有效作品时仅汇总可用', async () => {
+  const rows = ['null', '0', 'false', '""'].map(id => rawDouyinRow(id, november, 1));
+  const { result, ui, urls } = await extractRawPages(['{"status_code":0,"items":[' + rows.join(',') + '],"has_more":false}']);
+  assert.equal(result.count, 0);
+  assert.match(result.warning, /4 条作品缺少有效 ID.*ID 未返回 1 条，格式异常 3 条/);
+  assert.equal(extraCalls(urls).length, 0);
+  assert.equal(ui.elements.csv.disabled, false);
+  assert.equal(ui.elements.postCsv.disabled, true);
+  assert.equal(ui.elements.zipCover.disabled, true);
+});
+
+test('抖音长 ID 解析不改正文、统计值和普通字段，异常 JSON 仍按原规则重试', async () => {
+  let n = 0;
+  const title = 'test \\"id\\": 1234567890123456789';
+  const raw = '{"id":1,"title":' + JSON.stringify(title) + ',"item_id":  ' + longIdA +
+    ' ,"max_cursor":' + longIdB + ',"aweme_id": "' + longIdA + '","view_count":1234567890123456,"ratio":0.075}';
+  const { context } = content(undefined, {
+    setTimeout(fn, ms) { return setTimeout(fn, ms === 900 ? 0 : ms); },
+    async fetch() { return new Response(++n === 1 ? '{"id":' : raw); },
+  });
+  const data = await context.axhr('https://example.test/works', undefined, { parseText: context.parseDouyinWorkList });
+  assert.equal(n, 2);
+  assert.equal(data.id, 1);
+  assert.equal(data.item_id, longIdA);
+  assert.equal(data.aweme_id, longIdA);
+  assert.equal(data.max_cursor, longIdB);
+  assert.equal(data.title, title);
+  assert.equal(data.view_count, 1234567890123456);
+  assert.equal(data.ratio, 0.075);
+});
+
+test('抖音 14 条月度明细与 80 条打乱顺序的时长记录按 aweme_id 精确关联', async () => {
+  const pages = [0, 1].map(index => {
+    const items = [], aweme_list = [];
+    for (let i = index * 40; i < index * 40 + 40; i++) {
+      const id = String(BigInt(longIdA) + BigInt(i));
+      const alt = String(8000000000000000000n + BigInt(i));
+      const day = i < 32 ? '2026-12-10' : i < 46 ? '2026-11-20' : '2026-10-15';
+      items.push(rawDouyinRow(id, Date.parse(day + 'T12:00:00+08:00') / 1000, i));
+      aweme_list.unshift('{"item_id":' + alt + ',"aweme_id":' + id + ',"duration":' + (i + 10) * 1000 + '}');
+    }
+    return '{"status_code":0,"items":[' + items + '],"aweme_list":[' + aweme_list + '],"has_more":' + (1 - index) + ',"max_cursor":40}';
+  });
+  const { result, urls } = await extractRawPages(pages);
+  assert.equal(result.count, 14);
+  assert.equal(result.warning, '');
+  assert.deepEqual(Array.from(result.posts, p => p.duration), Array.from({ length: 14 }, (_, i) => i + 42));
+  assert.equal(extraCalls(urls).length, 28);
+  assert.equal(result.posts[0].coverFileName, '01_' + (BigInt(longIdA) + 32n) + '.jpg');
+});
+
+test('抖音未关联的时长记录不计作发布时间缺失，仅提示本期缺失的作品时长', async () => {
+  const { result } = await douyinPages([{
+    items: [douyinItem(1), douyinItem(2), { ...douyinItem(3), create_time: null }],
+    aweme_list: [{ item_id: '11', aweme_id: '12', duration: 77000 },
+      { item_id: '2', duration: 12000 }, { item_id: '13', duration: 88000 }],
+  }]);
+  assert.equal(result.count, 2);
+  assert.deepEqual(Array.from(result.posts, p => p.duration), ['', 12]);
+  assert.match(result.warning, /1 条作品.*发布时间/);
+  assert.match(result.warning, /本期 1 篇作品.*时长/);
+  assert.doesNotMatch(result.warning, /3 条作品.*发布时间/);
+  assert.match(result.warning, /item_id 匹配 1 条，aweme_id 匹配 0 条/);
+});
+
+test('抖音冲突的时长标识不按顺序或近似整数匹配，不用其他作品 ID 补查', async () => {
+  const { result, calls } = await douyinPages([{
+    items: [douyinItem(longIdA), douyinItem(longIdB)],
+    aweme_list: [{ item_id: longIdA, aweme_id: longIdB, duration: 55000 }],
+  }]);
+  assert.deepEqual(Array.from(result.posts, p => p.duration), ['', '']);
+  const ids = extraCalls(calls).filter(u => u.includes('play/source')).map(u => new URL(u).searchParams.get('item_id'));
+  assert.deepEqual(ids.sort(), [longIdA, longIdB]);
+  assert.match(result.warning, /时长/);
+});
+
+test('抖音按 aweme_id 跨页补齐时长，仅有时长无任何作品基础记录时提示列表异常', async () => {
+  const good = await douyinPages([
+    { items: [douyinItem('1')], aweme_list: [{ aweme_id: '2', duration: 1000 }] },
+    { items: [douyinItem('2')], aweme_list: [{ item_id: '1', duration: 2000 }] },
+  ]);
+  assert.deepEqual(Array.from(good.result.posts, p => p.duration), [2, 1]);
+  assert.equal(good.result.warning, '');
+  const lost = await douyinPages([{ aweme_list: [{ item_id: '22', duration: 33000 }] }]);
+  assert.equal(lost.result.count, 0);
+  assert.match(lost.result.warning, /基础信息.*不完整/);
+});
+
+test('抖音关联重复与矛盾的时长，只有唯一值可用', async () => {
+  const { result } = await douyinPages([{
+    items: [douyinItem(1), douyinItem(2)],
+    aweme_list: [{ item_id: '1', duration: 10000 }, { item_id: '1', duration: 10000 },
+      { item_id: '2', duration: 11000 }, { aweme_id: '2', duration: 44000 }],
+  }]);
+  assert.deepEqual(Array.from(result.posts, p => p.duration), [10, '']);
+  assert.match(result.warning, /本期 1 篇作品.*时长/);
+});
+
+test('抖音 WebP 封面导出为 JPEG，ZIP 文件名与先下载的明细保持一致', async () => {
+  const name = '01_' + longIdA + '.jpg';
+  const local = storage({ lastResult: { ...sample, coverFolder: '月度作品封面', posts: [
+    { coverUrl: 'https://cover.douyinpic.com/test', coverFileName: name },
+  ] } });
+  const actual = popup(local);
+  await tick();
+  const bytes = Buffer.from('RIFF....WEBPVP8 ');
+  actual.context.fetch = async () => mockCover(bytes, 'image/webp');
+  let closed = false, drawn = false;
+  actual.context.createImageBitmap = async blob => {
+    assert.deepEqual(Buffer.from(await blob.arrayBuffer()), bytes);
+    return { width: 160, height: 90, close() { closed = true; } };
+  };
+  actual.context.OffscreenCanvas = class {
+    constructor(w, h) { assert.deepEqual([w,h], [160,90]); }
+    getContext() { return { drawImage() { drawn = true; } }; }
+    async convertToBlob({ type }) {
+      assert.equal(type, 'image/jpeg');
+      assert.ok(drawn);
+      return new Blob([Buffer.from([255,216,255,224,0,16,74,70,73,70,0,1,255,217])], { type });
+    }
+  };
+  const saved = [];
+  actual.context.saveBlob = async (name, blob) => { saved.push(Buffer.from(await blob.arrayBuffer())); return true; };
+  await actual.elements.zipCover.events.click();
+  assert.ok(closed);
+  assert.equal(saved.length, 1);
+  const zip = saved[0];
+  const start = 30 + zip.readUInt16LE(26) + zip.readUInt16LE(28);
+  assert.ok(zip.includes(Buffer.from(name)));
+  assert.equal(zip.subarray(start, start + 3).toString('hex'), 'ffd8ff');
+});
+
+test('抖音已有 JPEG 原样保留，WebP 解码失败不写入伪 JPEG', async () => {
+  const local = storage({ lastResult: { ...sample, coverFolder: 'cover', posts: ['ok','bad'].map(key => ({
+    coverUrl: 'https://cover.douyinpic.com/' + key, coverFileName: key + '.jpg',
+  })) } });
+  const ui = popup(local);
+  await tick();
+  const jpeg = Buffer.from([255,216,255,224,0,16,74,70,73,70,0,1,255,217]);
+  ui.context.fetch = async url => mockCover(url.endsWith('/ok') ? jpeg : Buffer.from('RIFF....WEBPVP8 '));
+  ui.context.createImageBitmap = async () => { throw Error('decode failed'); };
+  let zip;
+  ui.context.saveBlob = async (name, blob) => { zip = Buffer.from(await blob.arrayBuffer()); return true; };
+  await ui.elements.zipCover.events.click();
+  assert.ok(zip.includes(jpeg));
+  assert.ok(!zip.includes(Buffer.from('bad.jpg')));
+  assert.match(ui.elements.status.textContent, /已打包 1 张封面.*1 张失败/);
 });

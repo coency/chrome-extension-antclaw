@@ -65,6 +65,15 @@ function workId(value) {
   if (typeof value === 'string') return value.trim() === '0' ? '' : value.trim();
   return Number.isSafeInteger(value) && value > 0 ? String(value) : '';
 }
+// 抖音作品列表可能把 19 位标识和游标写成 JSON 数字。
+// 在转换为 Number 前保留十进制原文。第二个分支跳过整个字符串，避免改写标题中的类似文本。
+function parseDouyinWorkList(text) {
+  const tokens = /"(?:id|item_id|aweme_id|max_cursor)"\s*:\s*([1-9]\d{15,})(?=\s*[,}])|"(?:[^"\\]|\\.)*"/g;
+  const exact = text.replace(tokens, (token, digits) =>
+    digits ? token.slice(0, -digits.length) + '"' + digits + '"' : token);
+  return JSON.parse(exact);
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const REQ_TIMEOUT_MS = 20000; // 单次请求超时（避免网络挂起让弹窗永远停在「提取中」）
 // CSV 公式注入防护：只给「不是纯数字」的文本加前置 '，否则负数（如 粉丝净增 -3）会被写成 '-3
@@ -73,7 +82,7 @@ function esc(v) { v = String(v == null ? '' : v); if (/^[=+\-@\t\r]/.test(v) && 
 function toCsv(rows) { return rows.map((r) => r.map(esc).join(',')).join('\n') + '\n'; }
 
 // ================= 微信视频号 =================
-async function axhr(url, opt, shouldStop) {
+async function axhr(url, opt, { shouldStop, parseText } = {}) {
   // 网络错误/超时重试；HTTP 错误（401/403/500）不再重试并给出明确提示；JSON 解析失败才重试。
   // 注意：此处不要引入名为 last 的变量，会遮蔽上面的全局工具函数 last()。
   for (let k = 0; k < 3; k++) {
@@ -84,7 +93,7 @@ async function axhr(url, opt, shouldStop) {
     try {
       r = await fetch(url, Object.assign({ credentials: 'include' }, opt, { signal: ctl.signal }));
       // 必须 await 正文读取；fetch 在响应头到达时就会返回，此时仍可能超时。
-      if (r.ok) return await r.json();
+      if (r.ok) return parseText ? parseText(await r.text()) : await r.json();
     } catch (e) {
       // 网络错误、正文读取超时或 JSON 解析失败，按相同的有限次数重试。
     } finally { clearTimeout(timer); }
@@ -287,6 +296,31 @@ async function pMap(limit, items, fn) {
   await Promise.all(Array.from({ length: n }, () => worker()));
   return results;
 }
+// 只有 items 是作品列表。aweme_list 用于补时长，允许乱序、跨页或两个 ID 不同。
+function linkDouyinDurations(byId, media) {
+  let unmatched = 0, itemMatches = 0, awemeMatches = 0, durationValues = 0;
+  const conflicts = new Set();
+  for (const row of media) {
+    const direct = byId.get(row.itemId), alternate = byId.get(row.awemeId);
+    if (direct && alternate && direct !== alternate) {
+      conflicts.add(direct);
+      conflicts.add(alternate);
+      continue;
+    }
+    const match = direct || alternate;
+    if (!match) { unmatched++; continue; }
+    if (direct) itemMatches++;
+    if (alternate) awemeMatches++;
+    const ms = metricNumber(row.duration);
+    if (ms === '') continue;
+    durationValues++;
+    if (match.durationMs !== undefined && match.durationMs !== ms) conflicts.add(match);
+    else match.durationMs = ms;
+  }
+  for (const entry of conflicts) delete entry.durationMs;
+  return { unmatched, itemMatches, awemeMatches, durationValues };
+}
+
 async function douyinExtract(period, concurrency) {
   const scopeLabel = period === 'week' ? '周度' : '月度';
   const R = period === 'week' ? weekInfo() : monthInfo();
@@ -329,11 +363,12 @@ async function douyinExtract(period, concurrency) {
     [...values(fields, dash), ...values(fanFields, fans)]);
 
   // 保留每一页已确认的作品。列表中断仍能生成明细，登录过期后不再发起新请求。
-  const byId = new Map(), cursors = new Set(['0']);
-  let cursor = 0, duplicates = 0, missingIds = 0, missingDates = 0;
+  const byId = new Map(), media = [], cursors = new Set(['0']);
+  let cursor = 0, duplicates = 0, missingIds = 0, missingDates = 0, absentIds = 0;
   try {
     for (let page = 1; !loginExpired && page <= 200; page++) {
-      const j = await axhr('https://creator.douyin.com/janus/douyin/creator/pc/work_list?status=0&count=40&max_cursor=' + encodeURIComponent(cursor) + '&scene=star_atlas&device_platform=android&aid=1128');
+      const url = 'https://creator.douyin.com/janus/douyin/creator/pc/work_list?status=0&count=40&max_cursor=' + encodeURIComponent(cursor) + '&scene=star_atlas&device_platform=android&aid=1128';
+      const j = await axhr(url, undefined, { parseText: parseDouyinWorkList });
       assertLogin(j);
       if (!j || (!Array.isArray(j.items) && !Array.isArray(j.aweme_list)) ||
           (j.items != null && !Array.isArray(j.items)) || (j.aweme_list != null && !Array.isArray(j.aweme_list))) {
@@ -342,18 +377,16 @@ async function douyinExtract(period, concurrency) {
       const its = j.items || [], aws = j.aweme_list || [];
       for (const it of its) {
         const id = workId(it?.id);
-        if (!id) { missingIds++; continue; }
-        const entry = byId.get(id);
-        if (!entry) byId.set(id, { item: it, aweme: null });
-        else if (!entry.item) entry.item = it;
-        else duplicates++;
+        if (!id) {
+          missingIds++;
+          if (it?.id == null) absentIds++;
+          continue;
+        }
+        if (byId.has(id)) duplicates++;
+        else byId.set(id, { id, item: it });
       }
       for (const aw of aws) {
-        const id = workId(aw?.item_id);
-        if (!id) continue;
-        const entry = byId.get(id);
-        if (!entry) byId.set(id, { item: null, aweme: aw });
-        else if (!entry.aweme) entry.aweme = aw;
+        media.push({ itemId: workId(aw?.item_id), awemeId: workId(aw?.aweme_id), duration: aw?.duration });
       }
       if (j.has_more === false || j.has_more === 0 || j.has_more === '0') break;
       if (j.has_more !== true && j.has_more !== 1 && j.has_more !== '1') throw new Error('缺少有效的分页结束标记');
@@ -372,14 +405,21 @@ async function douyinExtract(period, concurrency) {
     warnNotes.push('作品列表获取失败，列表可能不完整，已取得的作品仍可导出（' + e.message + '）');
   }
   if (duplicates) warnNotes.push('已去重 ' + duplicates + ' 条重复作品；分页期间列表可能发生变化，请核对作品数量');
-  if (missingIds) warnNotes.push(missingIds + ' 条作品缺少有效 ID，已跳过');
+  if (missingIds) warnNotes.push(missingIds + ' 条作品缺少有效 ID，已跳过（列表中 ID 未返回 ' + absentIds + ' 条，格式异常 ' + (missingIds - absentIds) + ' 条，尚未按发布时间筛选）');
+  const { unmatched, itemMatches, awemeMatches, durationValues } = linkDouyinDurations(byId, media);
+  if (unmatched) warnNotes.push('列表中有 ' + unmatched + ' 条时长记录未匹配作品基础信息，未用于统计，作品列表可能不完整');
   const metas = [...byId.values()].filter(({ item }) => {
     const seconds = metricNumber(item?.create_time, { integer: true });
     if (!seconds || seconds >= 1e11) { missingDates++; return false; }
     const day = cDateYmd(seconds);
     return day >= R.startD && day <= R.endD;
   }).sort((a, b) => b.item.create_time - a.item.create_time);
-  if (missingDates) warnNotes.push(missingDates + ' 条作品缺少基础信息或有效发布时间，列表可能不完整');
+  if (missingDates) warnNotes.push(missingDates + ' 条作品缺少有效发布时间，无法判断是否属于本期');
+  const noDuration = metas.filter(entry => entry.durationMs === undefined).length;
+  if (noDuration && media.length) {
+    warnNotes.push('本期 ' + noDuration + ' 篇作品无法确认时长，对应单元格留空');
+    warnNotes.push('全部分页共 ' + byId.size + ' 条作品、' + media.length + ' 条媒体记录，item_id 匹配 ' + itemMatches + ' 条，aweme_id 匹配 ' + awemeMatches + ' 条，匹配到有效时长 ' + durationValues + ' 条');
+  }
 
   const srcName = k => ({ homepage_hot: '推荐页', familiar: '朋友页', follow: '关注页', homepage: '个人主页', search: '搜索' }[k] || k);
   const singleHeader = ['作品标题', '发布日期', '封面', '作品时长', '播放量', '点赞量', '评论量', '分享量', '收藏量', '弹幕量', '完播率', '5秒完播率', '2秒跳出率', '平均播放时长', '涨粉量', '脱粉量', '粉丝播放占比', '最大流量来源', '搜索关键词'];
@@ -390,7 +430,7 @@ async function douyinExtract(period, concurrency) {
   async function supplement(field, id, parse) {
     if (loginExpired) { field.skipped++; return ''; }
     try {
-      const json = await axhr(B + field.path + encodeURIComponent(id), undefined, () => loginExpired);
+      const json = await axhr(B + field.path + encodeURIComponent(id), undefined, { shouldStop: () => loginExpired });
       assertLogin(json);
       return parse(json);
     } catch (e) {
@@ -400,8 +440,8 @@ async function douyinExtract(period, concurrency) {
     }
   }
   const C = Math.max(1, Math.min(10, concurrency || 4));
-  const posts = await pMap(C, metas, async ({ item: cur, aweme: aw }, i) => {
-    const m = cur.metrics || {}, id = aw?.aweme_id || aw?.item_id || cur.id;
+  const posts = await pMap(C, metas, async ({ item: cur, id, durationMs }, i) => {
+    const m = cur.metrics || {};
     const cover = Array.isArray(cur.cover) ? cur.cover[0] : cur.cover;
     const coverUrl = cover?.url_list?.[0] || '';
     const maxSrc = await supplement(details.source, id, data => {
@@ -415,7 +455,7 @@ async function douyinExtract(period, concurrency) {
     });
     const avg = read(m.avg_view_second, '平均播放时长', 'seconds');
     return {
-      publish: cDateTimeS(cur.create_time), duration: read(aw?.duration, '作品时长', 'ms'),
+      publish: cDateTimeS(cur.create_time), duration: read(durationMs, '作品时长', 'ms'),
       title: String(cur.description || '').replace(/\s+/g, ' ').slice(0, 200),
       plays: read(m.view_count, '播放量'), digg: read(m.like_count, '点赞量'), comment: read(m.comment_count, '评论量'),
       share: read(m.share_count, '分享量'), collect: read(m.favorite_count, '收藏量'), danmaku: read(m.danmaku_count, '弹幕量'),

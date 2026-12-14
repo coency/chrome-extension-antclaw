@@ -182,19 +182,83 @@ test('后续分页失败仍保留前页作品', async () => {
   assert.match(result.warning, /列表可能不完整.*-400/);
 });
 
-for (const [name, mutate, expected] of [
-  ['缺日', (series) => series.pop(), /缺少 1 天/],
-  ['重复日期', (series) => series.push(series[0]), /重复日期/],
-  ['非法数值', (series) => { series[0].total_inc = null; }, /无效指标值/],
+test('B 站周报九项都缺周日时合计六天，周日发布的作品仍保留', async () => {
+  const series = Array.from({ length: 6 }, (_, i) => ({
+    date_key: seconds('2026-10-' + (19 + i) + 'T00:00:00+08:00'), total_inc: i + 1,
+  }));
+  const result = await setup({
+    graph: { code: 0, data: { data_tendency: Object.fromEntries(keys.map(k => [k, series])) } },
+    extraGraphResponse: () => ({ code: 0, data: { tendency: series } }),
+    pages: [[item(1, { pubtime: seconds('2026-10-25T12:00:00+08:00') })]],
+  }).extract('week');
+  const row = result.summaryCsv.trim().split('\n')[1].split(',');
+  assert.equal(result.periodName, '2026年43周');
+  assert.equal(row[0], '2026年43周');
+  assert.deepEqual(row.slice(1, 3), ['2026.10.19', '2026.10.25']);
+  assert.deepEqual(row.slice(3), Array(9).fill('21'));
+  assert.equal(result.warning, '');
+  assert.equal(result.count, 1);
+  assert.match(result.postCsv, /2026-10-25 12:00:00/);
+});
+
+test('B 站月报不同指标分别统计有效日期，完整指标和真实零值不受影响', async () => {
+  const data = trends();
+  data.play.splice(14, 1);
+  data.like.pop();
+  data.fan.pop();
+  data.coin = daily(0);
+  data.coin.pop();
+  data.comment = [];
+  const result = await setup({ graph: { code: 0, data: { data_tendency: data } } }).extract();
+  const row = result.summaryCsv.trim().split('\n')[1].split(',');
+  assert.deepEqual(row.slice(3), ['450', '435', '465', '0', '', '465', '465', '-29', '60']);
+  assert.equal(row[0], '2026年09月');
+  assert.doesNotMatch(result.warning, /已统计|2026\.09\.|播放量|投币量/);
+  assert.match(result.warning, /评论量.*留空/);
+});
+
+test('仅一天有效且为零、无作品时也能下载汇总，不计入周期外数据', async () => {
+  const play = [daily(0)[4], { date_key: seconds('2026-10-01T00:00:00+08:00'), total_inc: 50 }];
+  const result = await setup({ graph: { code: 0, data: { data_tendency: { play } } },
+    ...unavailableExtras, pages: [[]] }).extract();
+  const row = result.summaryCsv.trim().split('\n')[1].split(',');
+  assert.equal(result.count, 0);
+  assert.equal(row[0], '2026年09月');
+  assert.doesNotMatch(result.warning, /已统计|2026\.09\./);
+  assert.deepEqual(row.slice(3), ['0', ...Array(8).fill('')]);
+});
+
+for (const [name, mutate, expected, amount] of [
+  ['重复日期且数值相同', series => series.push(series[0]), /重复日期/, '465'],
+  ['重复日期且数值冲突', series => series.push({ ...series[0], total_inc: 100 }), /重复日期/, '464'],
+  ['非法数值', series => { series[0].total_inc = null; }, /无效指标值/, '464'],
+  ['无效日期', series => { series[0].date_key = null; }, /日期格式异常/, '464'],
 ]) {
-  test('汇总' + name + '时该列留空，其他列及作品仍可导出', async () => {
+  test('汇总' + name + '时保留能确认的日期和其他指标', async () => {
     const data = trends(); mutate(data.play);
     const result = await setup({ graph: { code: 0, data: { data_tendency: data } } }).extract();
     assert.match(result.warning, expected);
-    assert.equal(result.summaryCsv.trim().split('\n')[1].split(',')[3], '');
+    const row = result.summaryCsv.trim().split('\n')[1].split(',');
+    assert.deepEqual(row.slice(3, 5), [amount, '465']);
+    assert.equal(row[0], '2026年09月');
+    assert.doesNotMatch(result.warning, /已统计|2026\.09\./);
     assert.equal(result.count, 1);
   });
 }
+
+test('B 站按日合计时精确保留负净增，最终值超出安全范围的列留空', async () => {
+  const data = trends();
+  data.fan = daily(0);
+  data.fan[0].total_inc = Number.MAX_SAFE_INTEGER;
+  data.fan[1].total_inc = 2;
+  data.fan[2].total_inc = -Number.MAX_SAFE_INTEGER;
+  data.play[0].total_inc = Number.MAX_SAFE_INTEGER;
+  const result = await setup({ graph: { code: 0, data: { data_tendency: data } } }).extract();
+  const row = result.summaryCsv.trim().split('\n')[1].split(',');
+  assert.equal(row[3], '');
+  assert.equal(row[10], '2');
+  assert.match(result.warning, /播放量.*超出安全数值范围/);
+});
 
 test('汇总没有可用日期时不制造零值或空汇总下载，保留作品', async () => {
   const result = await setup({ ...unavailableExtras, graph: { code: 0, data: { data_tendency: {} } } }).extract();
@@ -407,18 +471,19 @@ test('扩展汇总只保留逐日访客合计，不把净增当粉丝存量', as
   assert.match(result.dataNote, /未跨日去重/);
 });
 
-test('访客缺日、数值异常或接口失败时留空，不影响原有指标', async () => {
+test('访客仅合计可靠日期，接口失败留空，不影响原有指标', async () => {
   const missing = daily(2); missing.pop();
   const invalid = daily(2); invalid[0].total_inc = -1;
-  for (const [payload, message] of [
-    [{ code: 0, data: { tendency: missing } }, /缺少 1 天/],
-    [{ code: 0, data: { tendency: invalid } }, /无效指标值/],
-    [{ code: -400, message: 'unsupported' }, /unsupported/],
+  for (const [payload, message, expected] of [
+    [{ code: 0, data: { tendency: missing } }, /^$/, '58'],
+    [{ code: 0, data: { tendency: invalid } }, /无效指标值/, '58'],
+    [{ code: -400, message: 'unsupported' }, /unsupported/, ''],
   ]) {
     const result = await setup({ extraGraphResponse: () => payload }).extract();
     const row = result.summaryCsv.trim().split('\n')[1].split(',');
     assert.equal(row[3], '465');
-    assert.deepEqual(row.slice(11), ['']);
+    assert.deepEqual(row.slice(11), [expected]);
+    assert.equal(row[0], '2026年09月');
     assert.match(result.warning, message);
   }
 });
